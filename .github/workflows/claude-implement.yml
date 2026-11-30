@@ -1,0 +1,30 @@
+# Factory implementation station: add the `agent:claude` label to an issue
+# with acceptance criteria and Claude Code opens a PR for it. Never merges,
+# never deploys; CI and human review remain the gate.
+# Shared logic: kyleswiger/aws-reusable-workflows claude-implement.yml.
+name: Claude implement
+
+on:
+  issues:
+    types: [labeled]
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+  id-token: write
+
+jobs:
+  implement:
+    if: github.event.label.name == 'agent:claude'
+    uses: kyleswiger/aws-reusable-workflows/.github/workflows/claude-implement.yml@v1
+    with:
+      issue-number: ${{ github.event.issue.number }}
+      # Mirrors ci.yml's python job, in a venv (the runner's system Python is
+      # externally managed). Terraform fmt/validate is left to CI on the PR.
+      verify: >-
+        python3 -m venv .venv && .venv/bin/pip install -r src/requirements.txt &&
+        .venv/bin/python -m compileall -q src &&
+        .venv/bin/python -m unittest discover -s tests -v
+      extra-allowed-tools: 'Bash(python3 -m venv:*),Bash(.venv/bin/pip install:*),Bash(.venv/bin/python -m compileall:*),Bash(.venv/bin/python -m unittest:*)'
+    secrets: inherit
