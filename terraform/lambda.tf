@@ -146,6 +146,17 @@ resource "aws_lambda_function" "webhook" {
   ]
 }
 
+# The review runs in an async self-invocation. Lambda retries a failed async
+# invocation twice by default, which reprocessed one delivery up to 3 times
+# (duplicate reviews, 3x Gemini quota). The handler now always returns
+# normally and retries Gemini itself; this also stops a crash or timeout from
+# being retried. A timeout is caught first by the in-handler watchdog, which
+# writes the `error` status.
+resource "aws_lambda_function_event_invoke_config" "webhook" {
+  function_name          = aws_lambda_function.webhook.function_name
+  maximum_retry_attempts = 0
+}
+
 resource "aws_lambda_function_url" "webhook" {
   function_name      = aws_lambda_function.webhook.function_name
   authorization_type = "NONE" # GitHub webhooks authenticate via HMAC inside the handler.

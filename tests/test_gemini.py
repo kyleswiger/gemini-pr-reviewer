@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 import sys
 import time
 import unittest
@@ -20,7 +21,8 @@ import httpx  # noqa: E402
 import gemini  # noqa: E402
 import reviewer  # noqa: E402
 
-OK_BODY = {"candidates": [{"content": {"parts": [{"text": "LGTM"}]}}]}
+REVIEW = "### 📌 Executive Summary\nLGTM"
+OK_BODY = {"candidates": [{"content": {"parts": [{"text": REVIEW}]}, "finishReason": "STOP"}]}
 
 
 def _model_of(request: httpx.Request) -> str:
@@ -105,7 +107,7 @@ class FallbackTests(unittest.IsolatedAsyncioTestCase):
             "primary": _always(lambda: _status(503, "UNAVAILABLE", "high demand")),
             "lite": _always(lambda: httpx.Response(200, json=OK_BODY)),
         })
-        self.assertEqual(await _review(_client(router, ["primary", "lite"])), "LGTM")
+        self.assertEqual(await _review(_client(router, ["primary", "lite"])), REVIEW)
         self.assertEqual(router.calls, ["primary", "lite"])
 
     async def test_500_falls_through_to_next_model(self):
@@ -113,7 +115,7 @@ class FallbackTests(unittest.IsolatedAsyncioTestCase):
             "primary": _always(lambda: _status(500, "INTERNAL")),
             "lite": _always(lambda: httpx.Response(200, json=OK_BODY)),
         })
-        self.assertEqual(await _review(_client(router, ["primary", "lite"])), "LGTM")
+        self.assertEqual(await _review(_client(router, ["primary", "lite"])), REVIEW)
         self.assertEqual(router.calls, ["primary", "lite"])
 
     async def test_read_timeout_falls_through_without_retrying_same_model(self):
@@ -121,7 +123,7 @@ class FallbackTests(unittest.IsolatedAsyncioTestCase):
             "primary": _raise(httpx.ReadTimeout),
             "lite": _always(lambda: httpx.Response(200, json=OK_BODY)),
         })
-        self.assertEqual(await _review(_client(router, ["primary", "lite"])), "LGTM")
+        self.assertEqual(await _review(_client(router, ["primary", "lite"])), REVIEW)
         self.assertEqual(router.calls, ["primary", "lite"])
 
     async def test_connect_timeout_falls_through(self):
@@ -129,7 +131,7 @@ class FallbackTests(unittest.IsolatedAsyncioTestCase):
             "primary": _raise(httpx.ConnectTimeout),
             "lite": _always(lambda: httpx.Response(200, json=OK_BODY)),
         })
-        self.assertEqual(await _review(_client(router, ["primary", "lite"])), "LGTM")
+        self.assertEqual(await _review(_client(router, ["primary", "lite"])), REVIEW)
 
     async def test_hung_request_is_capped_and_falls_through(self):
         # httpx's timeout is per read; a request that never completes must
@@ -139,7 +141,7 @@ class FallbackTests(unittest.IsolatedAsyncioTestCase):
             "lite": _always(lambda: httpx.Response(200, json=OK_BODY)),
         })
         with mock.patch.object(gemini, "REQUEST_TIMEOUT_SECONDS", 0.2):
-            self.assertEqual(await _review(_client(router, ["primary", "lite"])), "LGTM")
+            self.assertEqual(await _review(_client(router, ["primary", "lite"])), REVIEW)
         self.assertEqual(router.calls, ["primary", "lite"])
 
     async def test_400_does_not_fall_through(self):
@@ -156,7 +158,7 @@ class FallbackTests(unittest.IsolatedAsyncioTestCase):
         router = _Router({"primary": _always(lambda: next(responses))})
         with mock.patch.object(gemini.asyncio, "sleep", new=mock.AsyncMock()) as sleep, \
                 mock.patch.object(gemini, "RETRY_BUDGET_SECONDS", 45.0):
-            self.assertEqual(await _review(_client(router, ["primary", "lite"])), "LGTM")
+            self.assertEqual(await _review(_client(router, ["primary", "lite"])), REVIEW)
         self.assertEqual(router.calls, ["primary", "primary"])
         sleep.assert_awaited_once_with(2)
 
@@ -181,8 +183,18 @@ class DeadlineTests(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_default_budget_fits_lambda_timeout(self):
-        # The invariant itself: worst case Gemini wall-clock < Lambda timeout (120s).
-        self.assertLess(gemini.RETRY_BUDGET_SECONDS + gemini.REQUEST_TIMEOUT_SECONDS, 120)
+        # The invariant itself, against the deployed default rather than a
+        # copied number: Gemini's worst case + GitHub calls + the watchdog's
+        # status reserve must end before Lambda kills the sandbox.
+        tf = open(os.path.join(os.path.dirname(__file__), "..", "terraform", "variables.tf")).read()
+        match = re.search(
+            r'variable "lambda_timeout_seconds" \{.*?default\s*=\s*(\d+)', tf, re.DOTALL
+        )
+        lambda_timeout = int(match.group(1))
+        github_headroom = 30  # diff + files + review post + status, typically ~2s total
+        status_reserve = 20  # main.STATUS_RESERVE_SECONDS
+        budget = gemini.RETRY_BUDGET_SECONDS + gemini.REQUEST_TIMEOUT_SECONDS
+        self.assertLess(budget + github_headroom + status_reserve, lambda_timeout)
 
 
 @mock.patch.multiple(gemini, **FAST)
@@ -231,6 +243,83 @@ class AllFailStatusTests(unittest.IsolatedAsyncioTestCase):
         exc = await self._all_fail(_always(lambda: _status(503, "UNAVAILABLE")), models)
         self.assertLessEqual(len(exc.status_description), 140)
         self.assertTrue(exc.status_description.startswith("Gemini unavailable (503) on "))
+
+
+def _candidate(parts, finish="STOP"):
+    body = {"candidates": [{"content": {"parts": parts}}]}
+    if finish is not None:
+        body["candidates"][0]["finishReason"] = finish
+    return lambda: httpx.Response(200, json=body)
+
+
+@mock.patch.multiple(gemini, **FAST)
+class IncompleteReviewTests(unittest.IsolatedAsyncioTestCase):
+    """Issue #15: a truncated/fragment answer must never come back as a review."""
+
+    async def test_max_tokens_falls_back_to_next_model(self):
+        router = _Router({
+            "primary": _always(_candidate([{"text": "(models.Card.user_id == user_id"}], "MAX_TOKENS")),
+            "lite": _always(lambda: httpx.Response(200, json=OK_BODY)),
+        })
+        self.assertEqual(await _review(_client(router, ["primary", "lite"])), REVIEW)
+        self.assertEqual(router.calls, ["primary", "lite"])
+
+    async def test_all_truncated_raises_incomplete_with_reason(self):
+        router = _Router({m: _always(_candidate([{"text": REVIEW[:10]}], "MAX_TOKENS")) for m in ("a", "b")})
+        with self.assertRaises(gemini.GeminiIncomplete) as ctx:
+            await _review(_client(router, ["a", "b"]))
+        self.assertEqual(router.calls, ["a", "b"])  # no same-model retry
+        self.assertEqual(
+            ctx.exception.status_description, "Gemini review incomplete (MAX_TOKENS) on a, b"
+        )
+
+    async def test_fragment_without_summary_is_rejected_even_on_stop(self):
+        fragment = " extremely rare and invalid HCL anyway.\n\nLet's look at another edge case:"
+        router = _Router({"a": _always(_candidate([{"text": fragment}]))})
+        with self.assertRaises(gemini.GeminiIncomplete) as ctx:
+            await _review(_client(router, ["a"]))
+        self.assertEqual(ctx.exception.failures[0].reason, "MALFORMED")
+
+    async def test_thought_parts_are_dropped_and_text_parts_joined(self):
+        parts = [
+            {"text": "Let's look at another edge case", "thought": True},
+            {"text": "### 📌 Executive Summary\n"},
+            {"text": "Looks fine."},
+        ]
+        router = _Router({"a": _always(_candidate(parts))})
+        self.assertEqual(
+            await _review(_client(router, ["a"])), "### 📌 Executive Summary\nLooks fine."
+        )
+
+    async def test_only_thoughts_is_empty(self):
+        router = _Router({"a": _always(_candidate([{"text": "thinking", "thought": True}]))})
+        with self.assertRaises(gemini.GeminiIncomplete) as ctx:
+            await _review(_client(router, ["a"]))
+        self.assertEqual(ctx.exception.failures[0].reason, "EMPTY")
+
+    async def test_blocked_prompt_has_no_candidates(self):
+        router = _Router({
+            "a": _always(lambda: httpx.Response(200, json={"promptFeedback": {"blockReason": "SAFETY"}})),
+        })
+        with self.assertRaises(gemini.GeminiIncomplete) as ctx:
+            await _review(_client(router, ["a"]))
+        self.assertEqual(ctx.exception.status_description, "Gemini review incomplete (SAFETY) on a")
+
+    async def test_missing_finish_reason_relies_on_format_check(self):
+        router = _Router({"a": _always(_candidate([{"text": REVIEW}], finish=None))})
+        self.assertEqual(await _review(_client(router, ["a"])), REVIEW)
+
+    async def test_truncated_then_unavailable_is_plain_unavailable(self):
+        router = _Router({
+            "a": _always(_candidate([{"text": "x"}], "MAX_TOKENS")),
+            "b": _always(lambda: _status(503, "UNAVAILABLE")),
+        })
+        with self.assertRaises(gemini.GeminiUnavailable) as ctx:
+            await _review(_client(router, ["a", "b"]))
+        self.assertNotIsInstance(ctx.exception, gemini.GeminiIncomplete)
+        self.assertEqual(
+            ctx.exception.status_description, "Gemini failed: a incomplete (MAX_TOKENS), b 503"
+        )
 
 
 class ReviewerStatusTests(unittest.IsolatedAsyncioTestCase):

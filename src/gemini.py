@@ -31,8 +31,24 @@ FALLBACK_MODELS = [
 # Total wall-clock we will spend sleeping between retries. Must stay well
 # under the Lambda timeout — see the timeout invariant in CLAUDE.md.
 RETRY_BUDGET_SECONDS = float(os.environ.get("GEMINI_RETRY_BUDGET_SECONDS", "45"))
-REQUEST_TIMEOUT_SECONDS = 45.0
+# generateContent is not streamed: nothing arrives until the whole review is
+# written, so httpx's *read* timeout is really a cap on generation time. At 45s
+# a thinking model on a large diff routinely hit ReadTimeout after Google had
+# already done the work; 90s fits observed generation times. Worst case for all
+# Gemini work is RETRY_BUDGET + REQUEST_TIMEOUT = 135s, well inside the 240s
+# Lambda timeout (terraform/variables.tf) — see the invariant in CLAUDE.md.
+REQUEST_TIMEOUT_SECONDS = float(os.environ.get("GEMINI_REQUEST_TIMEOUT_SECONDS", "90"))
+CONNECT_TIMEOUT_SECONDS = 10.0
 MAX_ATTEMPTS_PER_MODEL = 4
+
+# Thinking tokens count against maxOutputTokens. At 4096 a long think left too
+# little room for the review itself and the answer came back cut off
+# (finishReason MAX_TOKENS) — the fragment reviews of issue #15.
+MAX_OUTPUT_TOKENS = int(os.environ.get("GEMINI_MAX_OUTPUT_TOKENS", "8192"))
+
+# SYSTEM_PROMPT requires this heading. A response without it is not the
+# formatted review (a fragment, or reasoning text), whatever finishReason says.
+REQUIRED_REVIEW_MARKER = "executive summary"
 
 _DURATION_RE = re.compile(r"^([0-9.]+)s$")
 
@@ -48,8 +64,10 @@ STATUS_DESCRIPTION_MAX = 140  # GitHub truncates commit status descriptions here
 class _ModelUnavailable(Exception):
     """One model cannot serve this request; the caller may try the next one.
 
-    `kind` is "quota" (429), "unavailable" (5xx, `status` holds the code) or
-    "timeout" (transport timeout, or our own wall-clock cap on the request).
+    `kind` is "quota" (429), "unavailable" (5xx, `status` holds the code),
+    "timeout" (transport timeout, or our own wall-clock cap on the request) or
+    "incomplete" (200, but not a finished review: `reason` holds the
+    finishReason, block reason, or EMPTY/MALFORMED).
     """
 
     def __init__(
@@ -59,12 +77,14 @@ class _ModelUnavailable(Exception):
         status: int | None = None,
         retry_after: float | None = None,
         daily: bool = False,
+        reason: str | None = None,
     ) -> None:
         self.model = model
         self.kind = kind
         self.status = status
         self.retry_after = retry_after
         self.daily = daily
+        self.reason = reason
         super().__init__(f"{model} {self.label}")
 
     @property
@@ -73,6 +93,8 @@ class _ModelUnavailable(Exception):
             return "quota"
         if self.kind == "timeout":
             return "timeout"
+        if self.kind == "incomplete":
+            return f"incomplete ({self.reason})"
         return str(self.status)
 
 
@@ -94,6 +116,11 @@ class GeminiQuotaExhausted(GeminiUnavailable):
     """Every candidate model answered 429 RESOURCE_EXHAUSTED."""
 
 
+class GeminiIncomplete(GeminiUnavailable):
+    """Every candidate answered, but none returned a finished review
+    (truncated, blocked, empty, or missing the required format)."""
+
+
 def _describe_failures(failures: list[_ModelUnavailable], skipped: list[str]) -> str:
     models = ", ".join(f.model for f in failures) or "none"
     kinds = {f.kind for f in failures}
@@ -106,6 +133,9 @@ def _describe_failures(failures: list[_ModelUnavailable], skipped: list[str]) ->
         text = f"Gemini unavailable ({codes}) on {models}"
     elif kinds == {"timeout"}:
         text = f"Gemini timed out on {models}"
+    elif kinds == {"incomplete"}:
+        reasons = "/".join(dict.fromkeys(str(f.reason) for f in failures))
+        text = f"Gemini review incomplete ({reasons}) on {models}"
     else:
         text = "Gemini failed: " + ", ".join(f"{f.model} {f.label}" for f in failures)
     if skipped:
@@ -249,7 +279,7 @@ class GeminiClient:
             ],
             "generationConfig": {
                 "temperature": 0.2,
-                "maxOutputTokens": 4096,
+                "maxOutputTokens": MAX_OUTPUT_TOKENS,
             },
         }
 
@@ -265,9 +295,8 @@ class GeminiClient:
         deadline = loop.time() + RETRY_BUDGET_SECONDS
         hard_deadline = deadline + REQUEST_TIMEOUT_SECONDS
 
-        async with httpx.AsyncClient(
-            timeout=REQUEST_TIMEOUT_SECONDS, transport=self._transport
-        ) as client:
+        timeout = httpx.Timeout(REQUEST_TIMEOUT_SECONDS, connect=CONNECT_TIMEOUT_SECONDS)
+        async with httpx.AsyncClient(timeout=timeout, transport=self._transport) as client:
             for i, model in enumerate(candidates):
                 if hard_deadline - loop.time() < MIN_REQUEST_SECONDS:
                     skipped = candidates[i:]
@@ -293,6 +322,8 @@ class GeminiClient:
 
         if failures and all(f.kind == "quota" for f in failures):
             raise GeminiQuotaExhausted(failures, skipped)
+        if failures and all(f.kind == "incomplete" for f in failures):
+            raise GeminiIncomplete(failures, skipped)
         raise GeminiUnavailable(failures, skipped)
 
     async def _generate(
@@ -305,8 +336,11 @@ class GeminiClient:
     ) -> str:
         """One model's request + retry loop.
 
-        Raises _ModelUnavailable on 429, on 5xx once retries run out, and on
-        any timeout — each means "this model can't serve us now, try the next".
+        Raises _ModelUnavailable on 429, on 5xx once retries run out, on any
+        timeout, and on a 200 that is not a finished review — each means "this
+        model can't serve us now, try the next". An incomplete answer is not
+        retried on the same model: at temperature 0.2 it would most likely be
+        cut off the same way, and it already spent a full generation.
         """
         # The key travels in a header, never the URL: httpx logs every request
         # URL at INFO, so a ?key= query string ends up in CloudWatch verbatim.
@@ -335,7 +369,7 @@ class GeminiClient:
                 )
                 raise _ModelUnavailable(model, "timeout") from exc
             if resp.status_code == 200:
-                return _extract_review(resp.json())
+                return _extract_review(_json_or_empty(resp), model)
 
             # 429/5xx are routine for generativelanguage.googleapis.com under
             # load (observed: 503 UNAVAILABLE failing a review outright, which
@@ -373,9 +407,43 @@ class GeminiClient:
         raise RuntimeError("unreachable: retry loop exited without a verdict")
 
 
-def _extract_review(data: dict) -> str:
-    try:
-        return data["candidates"][0]["content"]["parts"][0]["text"]
-    except (KeyError, IndexError) as exc:
-        logger.error("Failed to parse Gemini response payload: %s", data)
-        raise RuntimeError("Invalid response structure from Gemini API") from exc
+def _extract_review(data: dict, model: str) -> str:
+    """Return the finished review text, or raise _ModelUnavailable("incomplete").
+
+    Never returns a fragment (issue #15): the text of every non-thought part is
+    joined, and the result is rejected unless the candidate finished normally
+    (finishReason STOP, when the API reports one), is non-empty, and carries
+    the Executive Summary heading SYSTEM_PROMPT requires.
+    """
+    candidates = data.get("candidates") or []
+    if not candidates:
+        block = (data.get("promptFeedback") or {}).get("blockReason")
+        logger.error("Gemini %s returned no candidates (blockReason=%s)", model, block)
+        raise _ModelUnavailable(model, "incomplete", reason=block or "NO_CANDIDATES")
+
+    candidate = candidates[0] if isinstance(candidates[0], dict) else {}
+    finish = candidate.get("finishReason")
+    parts = (candidate.get("content") or {}).get("parts") or []
+    text = "".join(
+        str(p.get("text", ""))
+        for p in parts
+        if isinstance(p, dict) and not p.get("thought")
+    )
+
+    reason = None
+    if finish is not None and finish != "STOP":
+        reason = str(finish)
+    elif not text.strip():
+        reason = "EMPTY"
+    elif REQUIRED_REVIEW_MARKER not in text.lower():
+        reason = "MALFORMED"
+    if reason:
+        logger.error(
+            "Gemini %s returned an incomplete review (reason=%s finishReason=%s chars=%d)",
+            model,
+            reason,
+            finish,
+            len(text),
+        )
+        raise _ModelUnavailable(model, "incomplete", reason=reason)
+    return text
