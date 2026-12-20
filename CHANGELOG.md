@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.0.3](https://github.com/kyleswiger/gemini-pr-reviewer/compare/v1.0.2...v1.0.3) (2026-12-20)
+
+
+### Bug Fixes
+
+* process each delivery once, reject truncated reviews, close unsigned async path, S3 backend ([#24](https://github.com/kyleswiger/gemini-pr-reviewer/issues/24)) ([c93fee7](https://github.com/kyleswiger/gemini-pr-reviewer/commit/c93fee77cae3ce9e180035b704a625b577806679))
+
 ## [1.0.2](https://github.com/kyleswiger/gemini-pr-reviewer/compare/v1.0.1...v1.0.2) (2026-11-10)
 
 
