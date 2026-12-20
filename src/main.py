@@ -67,7 +67,6 @@ async def webhook(request: Request) -> JSONResponse:
     event = request.headers.get("X-GitHub-Event", "unknown")
     delivery = request.headers.get("X-GitHub-Delivery", "unknown")
 
-    # If payload is passed via async Lambda invocation
     try:
         payload = json.loads(body or b"{}")
     except json.JSONDecodeError:
@@ -76,11 +75,11 @@ async def webhook(request: Request) -> JSONResponse:
             status_code=status.HTTP_400_BAD_REQUEST, detail="invalid json"
         )
 
-    # Check if this is an internal async invocation
-    if payload.get("is_async_exec") is True:
-        logger.info("Executing async PR review pipeline delivery=%s", delivery)
-        result = await run_pr_review_pipeline(payload)
-        return JSONResponse(status_code=200, content=result)
+    # Internal async invocations never come through HTTP — `handler` dispatches
+    # them before Mangum. An `is_async_exec` body here is just an unsigned
+    # request and must clear the HMAC check like any other: this route used to
+    # run the pipeline for it *before* the check, letting anyone trigger a
+    # review and a `success` status on an arbitrary repo/sha.
 
     # Validate webhook secret from SSM
     try:
