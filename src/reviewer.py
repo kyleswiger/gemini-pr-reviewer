@@ -4,7 +4,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from github import GitHubClient
-from gemini import GeminiClient, GeminiQuotaExhausted, GeminiUnavailable
+from gemini import GeminiClient, GeminiIncomplete, GeminiQuotaExhausted, GeminiUnavailable
 
 logger = logging.getLogger()
 
@@ -42,6 +42,14 @@ async def run_pr_review_pipeline(payload: dict, timeout_seconds: float | None = 
         logger.error("PR review out of Gemini quota for %s@%s: %s", repo, sha, exc)
         await _report_status(repo, sha, "error", exc.status_description)
         return {"success": False, "reason": "quota_exhausted"}
+    except GeminiIncomplete as exc:
+        # Every candidate answered but none finished the review (issue #15:
+        # truncated at MAX_TOKENS, blocked, or unformatted). Posting the
+        # fragment under a `success` status would pass the gate on a review
+        # that never happened, so nothing is posted and the check goes red.
+        logger.error("PR review incomplete for %s@%s: %s", repo, sha, exc)
+        await _report_status(repo, sha, "error", exc.status_description)
+        return {"success": False, "reason": "gemini_incomplete"}
     except GeminiUnavailable as exc:
         # Every candidate answered 5xx or timed out. Also not re-raised: the
         # attempt already spent up to RETRY_BUDGET + REQUEST_TIMEOUT seconds,

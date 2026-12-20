@@ -21,7 +21,8 @@ import httpx  # noqa: E402
 import gemini  # noqa: E402
 import reviewer  # noqa: E402
 
-OK_BODY = {"candidates": [{"content": {"parts": [{"text": "LGTM"}]}}]}
+REVIEW = "### 📌 Executive Summary\nLGTM"
+OK_BODY = {"candidates": [{"content": {"parts": [{"text": REVIEW}]}, "finishReason": "STOP"}]}
 
 
 def _model_of(request: httpx.Request) -> str:
@@ -106,7 +107,7 @@ class FallbackTests(unittest.IsolatedAsyncioTestCase):
             "primary": _always(lambda: _status(503, "UNAVAILABLE", "high demand")),
             "lite": _always(lambda: httpx.Response(200, json=OK_BODY)),
         })
-        self.assertEqual(await _review(_client(router, ["primary", "lite"])), "LGTM")
+        self.assertEqual(await _review(_client(router, ["primary", "lite"])), REVIEW)
         self.assertEqual(router.calls, ["primary", "lite"])
 
     async def test_500_falls_through_to_next_model(self):
@@ -114,7 +115,7 @@ class FallbackTests(unittest.IsolatedAsyncioTestCase):
             "primary": _always(lambda: _status(500, "INTERNAL")),
             "lite": _always(lambda: httpx.Response(200, json=OK_BODY)),
         })
-        self.assertEqual(await _review(_client(router, ["primary", "lite"])), "LGTM")
+        self.assertEqual(await _review(_client(router, ["primary", "lite"])), REVIEW)
         self.assertEqual(router.calls, ["primary", "lite"])
 
     async def test_read_timeout_falls_through_without_retrying_same_model(self):
@@ -122,7 +123,7 @@ class FallbackTests(unittest.IsolatedAsyncioTestCase):
             "primary": _raise(httpx.ReadTimeout),
             "lite": _always(lambda: httpx.Response(200, json=OK_BODY)),
         })
-        self.assertEqual(await _review(_client(router, ["primary", "lite"])), "LGTM")
+        self.assertEqual(await _review(_client(router, ["primary", "lite"])), REVIEW)
         self.assertEqual(router.calls, ["primary", "lite"])
 
     async def test_connect_timeout_falls_through(self):
@@ -130,7 +131,7 @@ class FallbackTests(unittest.IsolatedAsyncioTestCase):
             "primary": _raise(httpx.ConnectTimeout),
             "lite": _always(lambda: httpx.Response(200, json=OK_BODY)),
         })
-        self.assertEqual(await _review(_client(router, ["primary", "lite"])), "LGTM")
+        self.assertEqual(await _review(_client(router, ["primary", "lite"])), REVIEW)
 
     async def test_hung_request_is_capped_and_falls_through(self):
         # httpx's timeout is per read; a request that never completes must
@@ -140,7 +141,7 @@ class FallbackTests(unittest.IsolatedAsyncioTestCase):
             "lite": _always(lambda: httpx.Response(200, json=OK_BODY)),
         })
         with mock.patch.object(gemini, "REQUEST_TIMEOUT_SECONDS", 0.2):
-            self.assertEqual(await _review(_client(router, ["primary", "lite"])), "LGTM")
+            self.assertEqual(await _review(_client(router, ["primary", "lite"])), REVIEW)
         self.assertEqual(router.calls, ["primary", "lite"])
 
     async def test_400_does_not_fall_through(self):
@@ -157,7 +158,7 @@ class FallbackTests(unittest.IsolatedAsyncioTestCase):
         router = _Router({"primary": _always(lambda: next(responses))})
         with mock.patch.object(gemini.asyncio, "sleep", new=mock.AsyncMock()) as sleep, \
                 mock.patch.object(gemini, "RETRY_BUDGET_SECONDS", 45.0):
-            self.assertEqual(await _review(_client(router, ["primary", "lite"])), "LGTM")
+            self.assertEqual(await _review(_client(router, ["primary", "lite"])), REVIEW)
         self.assertEqual(router.calls, ["primary", "primary"])
         sleep.assert_awaited_once_with(2)
 
