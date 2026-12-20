@@ -62,9 +62,11 @@ Keep the generated value — you'll paste the same string into GitHub when regis
 
 ### 2. Deploy the Lambda
 
+State lives in S3 (`terraform/backend.hcl`: bucket `kyleswiger-tfstate-495407107865`, key `gemini-pr-reviewer/terraform.tfstate`, DynamoDB lock table `terraform-locks`). See [Deploying](#deploying) for the routine apply and the one-time migration from local state.
+
 ```bash
 cd terraform
-terraform init
+terraform init -backend-config=backend.hcl
 terraform plan
 terraform apply
 ```
@@ -99,6 +101,49 @@ aws logs tail /aws/lambda/gemini-pr-reviewer --follow --region us-east-1
 
 Expected: `received github event=pull_request action=opened delivery=<uuid>` and GitHub showing a 200 response within a few hundred ms.
 
+## Deploying
+
+There is no deploy pipeline: **what runs is whatever was last applied, not `main`.** Merging a fix does nothing until someone runs `terraform apply`.
+
+Check what is live against `main`:
+
+```bash
+aws lambda get-function-configuration --function-name gemini-pr-reviewer \
+  --region us-east-1 --query '{LastModified:LastModified,Timeout:Timeout,CodeSha256:CodeSha256}'
+git log -1 --format='%ci %h %s' origin/main -- src terraform
+```
+
+If `LastModified` is older than the last commit touching `src/` or `terraform/`, the deployed reviewer is behind `main`.
+
+### Routine apply
+
+Needs AWS credentials for account 495407107865 and `pip` on the PATH (the build step runs `pip install --platform manylinux2014_x86_64 --python-version 3.12`, so any local Python works).
+
+```bash
+git -C ~/gemini-pr-reviewer pull --ff-only
+cd ~/gemini-pr-reviewer/terraform
+terraform init -backend-config=backend.hcl
+terraform plan -out=tfplan      # expect: null_resource.lambda_build replaced, aws_lambda_function.webhook updated in place
+                                # (first apply after the 2026-12 reliability fix also creates aws_lambda_function_event_invoke_config.webhook)
+terraform apply tfplan
+aws lambda get-function-configuration --function-name gemini-pr-reviewer --region us-east-1 --query LastModified
+```
+
+Then push a commit to (or reopen) any PR in a repo wired to the webhook and watch `aws logs tail /aws/lambda/gemini-pr-reviewer --follow --region us-east-1` until the `gemini-pr-review` status resolves.
+
+### One-time: move local state to S3
+
+State used to live only in `terraform/terraform.tfstate` on the machine that first applied. Run this once, **from that machine's checkout** (the one holding the `.tfstate` file), before anyone applies from elsewhere:
+
+```bash
+cd ~/gemini-pr-reviewer/terraform
+terraform init -backend-config=backend.hcl -migrate-state   # answer "yes" to copy local state to S3
+terraform plan                                              # must show only the expected code/config changes, no creates of existing resources
+mv terraform.tfstate terraform.tfstate.pre-s3 && mv terraform.tfstate.backup terraform.tfstate.backup.pre-s3
+```
+
+Keep the `.pre-s3` copies until a successful apply against the S3 state.
+
 ## Configuration
 
 All defaults live in `terraform/variables.tf`. Override via `-var` or a `terraform.tfvars` file (git-ignored). Common overrides:
@@ -108,6 +153,7 @@ All defaults live in `terraform/variables.tf`. Override via `-var` or a `terrafo
 | `aws_region` | `us-east-1` | Where everything deploys. |
 | `lambda_architecture` | `x86_64` | Set to `arm64` for cheaper Graviton runs. |
 | `lambda_memory_mb` | `512` | More memory also means more CPU — bump if cold starts lag. |
+| `lambda_timeout_seconds` | `240` | Must cover the Gemini budget (90s request timeout + 45s retry budget) plus GitHub calls and a 20s reserve for the final status. |
 | `log_retention_days` | `14` | CloudWatch retention. |
 
 ## Roadmap
