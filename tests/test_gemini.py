@@ -245,6 +245,83 @@ class AllFailStatusTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(exc.status_description.startswith("Gemini unavailable (503) on "))
 
 
+def _candidate(parts, finish="STOP"):
+    body = {"candidates": [{"content": {"parts": parts}}]}
+    if finish is not None:
+        body["candidates"][0]["finishReason"] = finish
+    return lambda: httpx.Response(200, json=body)
+
+
+@mock.patch.multiple(gemini, **FAST)
+class IncompleteReviewTests(unittest.IsolatedAsyncioTestCase):
+    """Issue #15: a truncated/fragment answer must never come back as a review."""
+
+    async def test_max_tokens_falls_back_to_next_model(self):
+        router = _Router({
+            "primary": _always(_candidate([{"text": "(models.Card.user_id == user_id"}], "MAX_TOKENS")),
+            "lite": _always(lambda: httpx.Response(200, json=OK_BODY)),
+        })
+        self.assertEqual(await _review(_client(router, ["primary", "lite"])), REVIEW)
+        self.assertEqual(router.calls, ["primary", "lite"])
+
+    async def test_all_truncated_raises_incomplete_with_reason(self):
+        router = _Router({m: _always(_candidate([{"text": REVIEW[:10]}], "MAX_TOKENS")) for m in ("a", "b")})
+        with self.assertRaises(gemini.GeminiIncomplete) as ctx:
+            await _review(_client(router, ["a", "b"]))
+        self.assertEqual(router.calls, ["a", "b"])  # no same-model retry
+        self.assertEqual(
+            ctx.exception.status_description, "Gemini review incomplete (MAX_TOKENS) on a, b"
+        )
+
+    async def test_fragment_without_summary_is_rejected_even_on_stop(self):
+        fragment = " extremely rare and invalid HCL anyway.\n\nLet's look at another edge case:"
+        router = _Router({"a": _always(_candidate([{"text": fragment}]))})
+        with self.assertRaises(gemini.GeminiIncomplete) as ctx:
+            await _review(_client(router, ["a"]))
+        self.assertEqual(ctx.exception.failures[0].reason, "MALFORMED")
+
+    async def test_thought_parts_are_dropped_and_text_parts_joined(self):
+        parts = [
+            {"text": "Let's look at another edge case", "thought": True},
+            {"text": "### 📌 Executive Summary\n"},
+            {"text": "Looks fine."},
+        ]
+        router = _Router({"a": _always(_candidate(parts))})
+        self.assertEqual(
+            await _review(_client(router, ["a"])), "### 📌 Executive Summary\nLooks fine."
+        )
+
+    async def test_only_thoughts_is_empty(self):
+        router = _Router({"a": _always(_candidate([{"text": "thinking", "thought": True}]))})
+        with self.assertRaises(gemini.GeminiIncomplete) as ctx:
+            await _review(_client(router, ["a"]))
+        self.assertEqual(ctx.exception.failures[0].reason, "EMPTY")
+
+    async def test_blocked_prompt_has_no_candidates(self):
+        router = _Router({
+            "a": _always(lambda: httpx.Response(200, json={"promptFeedback": {"blockReason": "SAFETY"}})),
+        })
+        with self.assertRaises(gemini.GeminiIncomplete) as ctx:
+            await _review(_client(router, ["a"]))
+        self.assertEqual(ctx.exception.status_description, "Gemini review incomplete (SAFETY) on a")
+
+    async def test_missing_finish_reason_relies_on_format_check(self):
+        router = _Router({"a": _always(_candidate([{"text": REVIEW}], finish=None))})
+        self.assertEqual(await _review(_client(router, ["a"])), REVIEW)
+
+    async def test_truncated_then_unavailable_is_plain_unavailable(self):
+        router = _Router({
+            "a": _always(_candidate([{"text": "x"}], "MAX_TOKENS")),
+            "b": _always(lambda: _status(503, "UNAVAILABLE")),
+        })
+        with self.assertRaises(gemini.GeminiUnavailable) as ctx:
+            await _review(_client(router, ["a", "b"]))
+        self.assertNotIsInstance(ctx.exception, gemini.GeminiIncomplete)
+        self.assertEqual(
+            ctx.exception.status_description, "Gemini failed: a incomplete (MAX_TOKENS), b 503"
+        )
+
+
 class ReviewerStatusTests(unittest.IsolatedAsyncioTestCase):
     async def test_unavailable_sets_descriptive_error_status_and_does_not_raise(self):
         failure = gemini.GeminiUnavailable(
