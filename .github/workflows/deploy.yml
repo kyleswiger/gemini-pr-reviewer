@@ -1,0 +1,154 @@
+# Continuous deploy: every merge to main that touches the Lambda or its
+# Terraform is planned and applied by CI, so main and the live function cannot
+# drift apart for months again (they did: Aug 29 -> Dec 2026).
+#
+# Gate: the job declares `environment: prod`, whose required reviewer (the
+# owner) must approve before GitHub mints the OIDC token the deploy role
+# trusts (terraform/cicd.tf). Nothing reaches AWS unattended.
+#
+# Inert until bootstrapped: the preflight job fails with instructions while
+# the AWS_DEPLOY_ROLE_ARN repository variable is unset (README "Deploying").
+#
+# Public repo, so nothing deployment-specific is committed here: the role ARN
+# comes from a repository variable, and the account id is masked in logs.
+name: deploy
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "src/**"
+      - "terraform/**"
+      - ".github/workflows/deploy.yml"
+      - ".github/actions/build-lambda-package/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write # mint the OIDC token for configure-aws-credentials
+
+env:
+  AWS_REGION: us-east-1
+  FUNCTION_NAME: gemini-pr-reviewer # var.project_name default
+
+jobs:
+  preflight:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require the deploy role variable
+        env:
+          ROLE_ARN: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+        run: |
+          if [ -z "$ROLE_ARN" ]; then
+            msg="AWS_DEPLOY_ROLE_ARN is not set, so nothing was deployed. Bootstrap once: README \"Deploying\" (terraform apply, then gh variable set AWS_DEPLOY_ROLE_ARN)."
+            echo "::error::$msg"
+            echo "### Deploy skipped: not bootstrapped" >> "$GITHUB_STEP_SUMMARY"
+            echo "$msg" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
+  deploy:
+    needs: preflight
+    runs-on: ubuntu-latest
+    environment: prod
+    # One deploy at a time, never cancelled mid-apply: killing terraform apply
+    # leaves a held lock and a half-updated function. Held across the
+    # approval wait too, so merges queue (GitHub keeps only the newest pending
+    # run, which deploys the newest main).
+    concurrency:
+      group: deploy-prod
+      cancel-in-progress: false
+    defaults:
+      run:
+        working-directory: terraform
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Record start time
+        run: echo "DEPLOY_STARTED_AT=$(date -u +%s)" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12" # matches lambda_runtime
+
+      # main can hold a merge whose PR checks ran against an older base.
+      # Credentials are not configured yet at this point.
+      - name: Unit tests
+        working-directory: .
+        run: |
+          python -m pip install --quiet -r src/requirements.txt
+          python -m unittest discover -s tests
+
+      - uses: ./.github/actions/build-lambda-package
+
+      - uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: "1.9.6" # same as ci.yml and the existing state
+          terraform_wrapper: false # plain stdout for `terraform show -json`
+
+      - name: Assume the deploy role
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          role-session-name: gha-deploy-${{ github.run_id }}
+          mask-aws-account-id: true
+
+      - name: terraform init
+        run: terraform init -input=false -backend-config=backend.hcl
+
+      - name: terraform plan
+        run: |
+          set -euo pipefail
+          terraform plan -input=false -lock-timeout=300s -no-color -out=tfplan
+          terraform show -json tfplan > plan.json
+
+      - name: terraform apply
+        run: terraform apply -input=false -lock-timeout=300s -no-color tfplan
+
+      # A green apply is not proof the function runs the code this commit
+      # built. Compare the live CodeSha256 with the zip archive_file produced,
+      # and when the plan touched the function, require LastModified to be
+      # from this run.
+      - name: Verify the live function
+        run: |
+          set -euo pipefail
+          aws lambda wait function-updated-v2 --function-name "$FUNCTION_NAME"
+          read -r live_sha last_modified < <(aws lambda get-function-configuration \
+            --function-name "$FUNCTION_NAME" \
+            --query '[CodeSha256, LastModified]' --output text)
+          built_sha="$(openssl dgst -sha256 -binary .build/lambda.zip | base64 -w0)"
+          fn_changed="$(jq -r '[(.resource_changes // [])[]
+              | select(.address == "aws_lambda_function.webhook")
+              | .change.actions[] | select(. != "no-op")] | length > 0' plan.json)"
+          counts="$(jq -r '[(.resource_changes // [])[].change.actions | join("/")]
+              | map(select(. != "no-op" and . != "read"))
+              | group_by(.) | map("\(length) \(.[0])") | join(", ")' plan.json)"
+          modified_epoch="$(date -u -d "$last_modified" +%s)"
+
+          {
+            echo "### Deployed ${GITHUB_SHA::7} to prod"
+            echo ""
+            echo "| | |"
+            echo "|---|---|"
+            echo "| Plan | ${counts:-no changes} |"
+            echo "| Function changed by plan | ${fn_changed} |"
+            echo "| Live CodeSha256 | \`${live_sha}\` |"
+            echo "| Built package sha256 | \`${built_sha}\` |"
+            echo "| LastModified | ${last_modified} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          fail=0
+          if [ "$live_sha" != "$built_sha" ]; then
+            echo "::error::Live CodeSha256 ${live_sha} != built package ${built_sha}: the function is not running this commit's code."
+            fail=1
+          fi
+          if [ "$fn_changed" = "true" ] && [ "$modified_epoch" -lt "$DEPLOY_STARTED_AT" ]; then
+            echo "::error::The plan changed the function, but LastModified (${last_modified}) predates this run."
+            fail=1
+          fi
+          if [ "$fail" -ne 0 ]; then
+            echo "**Verification FAILED** — see the step log." >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          echo "**Verified:** the live function runs the package built from this commit." >> "$GITHUB_STEP_SUMMARY"

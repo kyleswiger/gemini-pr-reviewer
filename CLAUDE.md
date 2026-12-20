@@ -12,8 +12,10 @@ Phase roadmap lives in `MASTER_PLAN.md`; product intent in `REQUIREMENTS.md`. Ph
 
 Deployment *is* the build — Terraform hashes `src/**/*.{py,txt}` (`local.src_hash` in `terraform/main.tf`) and re-runs `pip install` + zip whenever source changes. There is no separate build step.
 
+Merges to `main` touching `src/`/`terraform/` deploy via `.github/workflows/deploy.yml` (OIDC role from `terraform/cicd.tf`, gated by the `prod` environment's required reviewer; plan → apply → live `CodeSha256` check). `drift.yml` plans weekly with a read-only role and fails on a non-empty plan. CI pre-builds `terraform/.build/package` with `.github/actions/build-lambda-package` — keep its `pip install` in sync with `null_resource.lambda_build`. The CI roles cannot change themselves: edits to `cicd.tf` are applied by hand (README "Deploying").
+
 ```bash
-cd terraform && terraform init -backend-config=backend.hcl && terraform apply   # build + deploy (state in S3; see README "Deploying")
+cd terraform && terraform init -backend-config=backend.hcl && terraform apply   # manual fallback / cicd.tf changes (state in S3)
 terraform fmt && terraform validate
 aws logs tail /aws/lambda/gemini-pr-reviewer --follow --region us-east-1
 ```
@@ -25,7 +27,7 @@ aws ssm put-parameter --name "/gemini-pr-reviewer/webhook_secret" --type SecureS
 # also required: /gemini-pr-reviewer/github_token, /gemini-pr-reviewer/gemini_api_key
 ```
 
-Tests are stdlib `unittest` (no extra deps; `pytest tests` also runs them) under `tests/`, using `httpx.MockTransport` injected via `GeminiClient(transport=...)`: `python -m unittest discover -s tests`. There is no linter. `ci.yml` compiles `src/`, resolves `requirements.txt`, runs the tests, and checks Terraform; the other workflows are `anthropics/claude-code-action` review jobs. `.venv/` is a local sandbox for importing/poking at `src/` — note it runs Python 3.14 while the Lambda package is built for **3.12** (`--python-version 3.12` in `terraform/lambda.tf`), so it is not a faithful runtime.
+Tests are stdlib `unittest` (no extra deps; `pytest tests` also runs them) under `tests/`, using `httpx.MockTransport` injected via `GeminiClient(transport=...)`: `python -m unittest discover -s tests`. There is no linter. `ci.yml` compiles `src/`, resolves `requirements.txt`, runs the tests, and checks Terraform; `deploy.yml`/`drift.yml` are above, `release.yml` is release-please, and the rest are `anthropics/claude-code-action` review jobs. `.venv/` is a local sandbox for importing/poking at `src/` — note it runs Python 3.14 while the Lambda package is built for **3.12** (`--python-version 3.12` in `terraform/lambda.tf`), so it is not a faithful runtime.
 
 For local runs, every secret getter in `src/ssm_secrets.py` falls back to an env var when the SSM read raises `ClientError`: `WEBHOOK_SECRET`, `GITHUB_TOKEN`, `GEMINI_API_KEY`.
 
@@ -43,7 +45,7 @@ GitHub ─webhook─▶ Lambda Function URL ─▶ Mangum ─▶ FastAPI /webhoo
 - `src/github.py` — REST client (PAT/token bearer auth, not GitHub App JWT yet). Diff fetch, files list, review post, commit status.
 - `src/gemini.py` — direct HTTP call to `generativelanguage.googleapis.com` (no SDK). System prompt + diff truncation at 80k chars live here.
 - `src/ssm_secrets.py` — SSM reads cached per execution environment in a module-level dict; cache survives warm invocations, so a rotated secret needs a cold start.
-- `terraform/` — one Lambda, one public Function URL (`authorization_type = "NONE"`), IAM role with scoped SSM read + KMS decrypt-via-SSM + self-invoke, explicit log group.
+- `terraform/` — one Lambda, one public Function URL (`authorization_type = "NONE"`), IAM role with scoped SSM read + KMS decrypt-via-SSM + self-invoke, explicit log group. `cicd.tf` adds the GitHub Actions deploy and drift roles.
 
 ### Invariants worth knowing
 

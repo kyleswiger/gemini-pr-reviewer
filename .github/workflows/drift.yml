@@ -1,0 +1,105 @@
+# Weekly drift signal: plan main against the live stack and fail when the plan
+# is not empty. Catches "merged but never deployed" (a deploy left waiting for
+# approval or failing), out-of-band console edits, and a manual apply from a
+# workstation (its package bytes differ from CI's; README "Deploying").
+#
+# Read-only: the drift role (terraform/cicd.tf) can read state and describe the
+# stack, nothing else, so the plan runs with -lock=false. It uses the `drift`
+# environment (no reviewers, main only) rather than `prod`, whose approval gate
+# would page the owner every week.
+#
+# GitHub disables scheduled workflows in a public repo after 60 days without
+# commits; re-enable it from the Actions tab if that happens.
+name: drift
+
+on:
+  schedule:
+    - cron: "23 13 * * 1" # Mondays 13:23 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: drift
+  cancel-in-progress: true
+
+jobs:
+  preflight:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require the drift role variable
+        env:
+          ROLE_ARN: ${{ vars.AWS_DRIFT_ROLE_ARN }}
+        run: |
+          if [ -z "$ROLE_ARN" ]; then
+            msg="AWS_DRIFT_ROLE_ARN is not set, so drift was not checked. Bootstrap once: README \"Deploying\"."
+            echo "::error::$msg"
+            echo "### Drift check skipped: not bootstrapped" >> "$GITHUB_STEP_SUMMARY"
+            echo "$msg" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
+  plan:
+    needs: preflight
+    runs-on: ubuntu-latest
+    environment: drift
+    defaults:
+      run:
+        working-directory: terraform
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      # Same bytes deploy.yml would ship, so an unchanged main plans empty.
+      - uses: ./.github/actions/build-lambda-package
+
+      - uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: "1.9.6"
+          terraform_wrapper: false
+
+      - name: Assume the drift role
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ vars.AWS_DRIFT_ROLE_ARN }}
+          aws-region: us-east-1
+          role-session-name: gha-drift-${{ github.run_id }}
+          mask-aws-account-id: true
+
+      - name: terraform init
+        run: terraform init -input=false -backend-config=backend.hcl
+
+      - name: terraform plan -detailed-exitcode
+        run: |
+          set +e
+          terraform plan -input=false -lock=false -no-color -detailed-exitcode -out=tfplan
+          rc=$?
+          set -e
+          case "$rc" in
+            0)
+              echo "### No drift: main matches the live stack" >> "$GITHUB_STEP_SUMMARY"
+              ;;
+            2)
+              {
+                echo "### DRIFT: main and the live stack differ"
+                echo ""
+                echo "Run the deploy workflow (or approve the pending one) to converge."
+                echo "If the only change is the Lambda code hash with no new commit, someone applied from a workstation."
+                echo ""
+                echo '```'
+                terraform show -no-color tfplan | grep -E '^\s*(#|[-+~]|Plan:)' | head -n 200
+                echo '```'
+              } >> "$GITHUB_STEP_SUMMARY"
+              echo "::error::terraform plan is not empty: the live stack has drifted from main."
+              exit 1
+              ;;
+            *)
+              echo "### Drift check errored (terraform plan exit $rc)" >> "$GITHUB_STEP_SUMMARY"
+              exit "$rc"
+              ;;
+          esac
