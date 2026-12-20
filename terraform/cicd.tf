@@ -19,10 +19,16 @@
 # one-time bootstrap. Both roles can still *read* themselves, because they
 # live in this stack's state and every plan refreshes them.
 #
-# Known residual: the deploy role can rewrite the execution role's inline
-# policies and ship code that runs as it, so a reviewed-and-approved deploy
-# is trusted with what that role can reach. A permissions boundary on
-# aws_iam_role.lambda_exec (lambda.tf) would cap that.
+# THE DEPLOY ROLE IS AS POWERFUL AS ANY POLICY IT WRITES. iam:PutRolePolicy on
+# the execution role plus lambda:UpdateFunctionCode means a deploy can grant
+# that role anything and run code as it. The control is the `prod` environment:
+# a required reviewer (the owner) and main as the only deployment branch, so
+# only reviewed, merged, approved code gets these credentials. The follow-up
+# that would actually cap it is a permissions boundary on
+# aws_iam_role.lambda_exec (lambda.tf), with PutRolePolicy conditioned on it.
+#
+# The execution role's existence and trust policy are NOT CI's: creating,
+# deleting or re-trusting it is a by-hand apply like cicd.tf.
 #
 # No AWS account value is written here: ARNs are built from
 # aws_caller_identity, and the state bucket follows the shared
@@ -245,23 +251,24 @@ data "aws_iam_policy_document" "ci_apply" {
 
   statement {
     sid = "ManageExecutionRole"
+    # Inline policies, tags and description only (see the header: PutRolePolicy
+    # is what makes this role as strong as the policy it writes). No
+    # CreateRole/DeleteRole/UpdateAssumeRolePolicy: the role already exists
+    # after the bootstrap apply.
     actions = [
-      "iam:CreateRole",
-      "iam:DeleteRole",
       "iam:DeleteRolePolicy",
-      "iam:ListInstanceProfilesForRole",
       "iam:PutRolePolicy",
       "iam:TagRole",
       "iam:UntagRole",
-      "iam:UpdateAssumeRolePolicy",
       "iam:UpdateRole",
       "iam:UpdateRoleDescription",
     ]
     resources = [local.exec_role_arn]
   }
 
-  # aws_iam_role_policy_attachment.lambda_basic — and nothing else can be
-  # attached, so the deploy role cannot hand the function AdministratorAccess.
+  # aws_iam_role_policy_attachment.lambda_basic. Only that managed policy can
+  # be attached; this does not bound the role (PutRolePolicy above can write
+  # any inline policy), it only keeps the managed-policy path explicit.
   statement {
     sid       = "AttachBasicExecutionOnly"
     actions   = ["iam:AttachRolePolicy", "iam:DetachRolePolicy"]
@@ -293,6 +300,9 @@ data "aws_iam_policy_document" "ci_apply" {
       "lambda:DeleteFunction",
       "lambda:DeleteFunctionEventInvokeConfig",
       "lambda:DeleteFunctionUrlConfig",
+      # deploy.yml's liveness check (unsigned request -> 401). Adds no power:
+      # this role can already replace the function's code.
+      "lambda:InvokeFunction",
       "lambda:PutFunctionEventInvokeConfig",
       "lambda:RemovePermission",
       "lambda:TagResource",
@@ -364,12 +374,15 @@ resource "aws_iam_role_policy" "ci_drift_plan" {
   policy = data.aws_iam_policy_document.ci_plan.json
 }
 
+# Sensitive: contains the account id, and CI logs are public.
 output "ci_deploy_role_arn" {
   description = "Role for deploy.yml. Set as the AWS_DEPLOY_ROLE_ARN repository variable."
   value       = one(module.ci_deploy[*].role_arn)
+  sensitive   = true
 }
 
 output "ci_drift_role_arn" {
   description = "Role for drift.yml. Set as the AWS_DRIFT_ROLE_ARN repository variable."
   value       = one(module.ci_drift[*].role_arn)
+  sensitive   = true
 }

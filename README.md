@@ -29,7 +29,8 @@ GitHub ──webhook──▶ Lambda Function URL ──▶ FastAPI (Mangum) ─
 ```
 src/              Lambda source (FastAPI + Mangum)
   main.py         POST /webhook handler + signature verification
-  requirements.txt
+  requirements.in  direct dependencies
+  requirements.txt pinned + hashed lock (uv pip compile)
 terraform/        IaC for the Lambda, IAM, Function URL, log group
   main.tf
   variables.tf
@@ -66,7 +67,7 @@ Keep the generated value — you'll paste the same string into GitHub when regis
 
 ### 2. Deploy the Lambda
 
-State lives in S3 (`terraform/backend.hcl`: bucket `kyleswiger-tfstate-495407107865`, key `gemini-pr-reviewer/terraform.tfstate`, DynamoDB lock table `terraform-locks`). See [Deploying](#deploying) for the CI pipeline, its one-time bootstrap, and the one-time migration from local state.
+State lives in S3 (`terraform/backend.hcl`: bucket `kyleswiger-tfstate-495407107865`, key `gemini-pr-reviewer/terraform.tfstate`, DynamoDB lock table `terraform-locks`). See [Deploying](#deploying) for the CI pipeline and its one-time bootstrap (which includes the migration from local state).
 
 ```bash
 cd terraform
@@ -80,7 +81,7 @@ On apply, Terraform will:
 2. Zip the package + `src/*.py` into `terraform/.build/lambda.zip`.
 3. Create the IAM role, scoped SSM read policy, CloudWatch log group, Lambda function, and public Function URL.
 
-The outputs include `webhook_url`. The GitHub webhook target is that URL with `webhook` appended:
+The outputs include `webhook_url` (sensitive: `terraform output -raw webhook_url`). The GitHub webhook target is that URL with `webhook` appended:
 
 ```
 https://<id>.lambda-url.<region>.on.aws/webhook
@@ -107,25 +108,22 @@ Expected: `received github event=pull_request action=opened delivery=<uuid>` and
 
 ## Deploying
 
-Every merge to `main` that touches `src/`, `terraform/` or the deploy workflow is deployed by [`deploy.yml`](.github/workflows/deploy.yml): unit tests, build, `terraform plan`, `terraform apply` of that saved plan, then a check that the live function's `CodeSha256` equals the package CI just built (and that `LastModified` is from this run when the plan touched the function). The run summary shows the plan counts and both hashes.
+Every merge to `main` that touches `src/`, `terraform/` or the deploy workflow is deployed by [`deploy.yml`](.github/workflows/deploy.yml): unit tests, build, `terraform plan`, `terraform apply` of that saved plan, then two checks:
 
-The job runs in the `prod` GitHub Environment. Its required reviewer has to approve each run (Actions tab, or the e-mail GitHub sends) before GitHub mints the OIDC token that the deploy role trusts, so nothing reaches AWS unattended. [`drift.yml`](.github/workflows/drift.yml) plans `main` against the live stack every Monday with a read-only role and fails when the plan is not empty, so a merge that never went live shows up within a week.
+- **Right bytes:** the live function's `CodeSha256` equals the package CI just built, and `LastModified` is from this run when the plan touched the function.
+- **Actually runs:** the job invokes the function with `GET /healthz` (must return 200: the package imports and routes) and an unsigned `POST /webhook` (must return 401: the webhook secret loads from SSM, where a failed read would be 500, and the HMAC gate rejects unsigned bodies). Neither calls GitHub or Gemini. A broken import surfaces as `FunctionError` and fails the run.
 
-Both roles are defined in [`terraform/cicd.tf`](terraform/cicd.tf). They can manage only this stack's resources and **cannot modify themselves**: a change to `cicd.tf` fails the CI apply with AccessDenied and is applied by hand, like the bootstrap below.
+The job runs in the `prod` GitHub Environment. Its required reviewer has to approve each run (Actions tab, or the e-mail GitHub sends) before GitHub mints the OIDC token that the deploy role trusts, and only `main` may deploy to it. [`drift.yml`](.github/workflows/drift.yml) plans `main` against the live stack every Monday with a read-only role and fails when the plan is not empty, so a merge that never went live shows up within a week.
+
+Both roles are defined in [`terraform/cicd.tf`](terraform/cicd.tf) and **cannot modify themselves**: a change to `cicd.tf` fails the CI apply with AccessDenied and is applied by hand. The deploy role can rewrite the execution role's inline policy and ship code that runs as it, so it is as powerful as any policy a deploy writes; the `prod` reviewer and the main-only branch rule are the control.
+
+`webhook_url`, `lambda_role_arn` and the CI role ARNs are sensitive outputs (Actions logs are public); read them with `terraform output -raw <name>`.
 
 ### One-time bootstrap (owner)
 
-Needs AWS credentials that can create IAM roles in the account. If state still lives in a local `terraform.tfstate`, do [move local state to S3](#one-time-move-local-state-to-s3) first. Then, from an up-to-date clone:
+Run in this order. The environments come first, so that when the roles appear there is no moment where a run could name `environment: prod` and get an unprotected, auto-created environment.
 
-```bash
-git -C ~/gemini-pr-reviewer pull --ff-only
-cd ~/gemini-pr-reviewer/terraform
-terraform init -backend-config=backend.hcl
-terraform plan -out=tfplan      # expect: the code update, plus the two CI roles and their three inline policies
-terraform apply tfplan
-```
-
-Then, in this order: environments first, so the approval gate exists before CI can assume anything.
+**1. Environments** (needs only `gh`):
 
 ```bash
 REPO=kyleswiger/gemini-pr-reviewer
@@ -138,24 +136,52 @@ gh api -X PUT "repos/$REPO/environments/prod" --input - <<JSON
 JSON
 gh api -X POST "repos/$REPO/environments/prod/deployment-branch-policies" -f name=main -f type=branch
 
-# drift: no reviewers (it is read-only and runs weekly); only main
+# drift: no reviewers (read-only, weekly); only main
 gh api -X PUT "repos/$REPO/environments/drift" --input - <<JSON
 {"deployment_branch_policy":{"protected_branches":false,"custom_branch_policies":true}}
 JSON
 gh api -X POST "repos/$REPO/environments/drift/deployment-branch-policies" -f name=main -f type=branch
+```
 
-# the role ARNs (repository variables, not committed)
+**2. Move state to S3 and apply.** State still lives only in `terraform/terraform.tfstate` on the machine that first applied; run this **from that checkout**, with AWS credentials that can create IAM roles:
+
+```bash
+git -C ~/gemini-pr-reviewer pull --ff-only
+cd ~/gemini-pr-reviewer/terraform
+terraform init -backend-config=backend.hcl -migrate-state   # answer "yes" to copy local state to S3
+terraform plan -out=tfplan
+#   expect: null_resource.lambda_build replaced, aws_lambda_function.webhook updated in place,
+#   aws_lambda_function_event_invoke_config.webhook created (first apply after the 2026-12 reliability fix),
+#   the two CI roles and their three inline policies created. No creates of other existing resources.
+terraform apply tfplan
+mv terraform.tfstate terraform.tfstate.pre-s3 && mv terraform.tfstate.backup terraform.tfstate.backup.pre-s3
+```
+
+Keep the `.pre-s3` copies until a CI deploy has succeeded against the S3 state.
+
+**3. Wire CI and run it:**
+
+```bash
+REPO=kyleswiger/gemini-pr-reviewer
 gh variable set AWS_DEPLOY_ROLE_ARN -R "$REPO" --body "$(terraform output -raw ci_deploy_role_arn)"
 gh variable set AWS_DRIFT_ROLE_ARN  -R "$REPO" --body "$(terraform output -raw ci_drift_role_arn)"
-
-# first CI deploy and first drift check
 gh workflow run deploy.yml -R "$REPO"     # approve it in the Actions tab
-gh workflow run drift.yml -R "$REPO"
+gh workflow run drift.yml -R "$REPO"      # after the deploy finishes
 ```
 
 Until `AWS_DEPLOY_ROLE_ARN` is set, each deploy run fails at its `preflight` job with a pointer to this section, and touches nothing.
 
-The first CI deploy re-uploads the function code even though `src/` is unchanged: a workstation build contains `.pyc` files for the local Python and shebangs with the local interpreter path, while CI builds without `.pyc` from a fixed-path venv ([`build-lambda-package`](.github/actions/build-lambda-package/action.yml) explains why). From then on CI builds are byte-identical run to run, so an unchanged `main` plans empty.
+The first CI deploy re-uploads the function code even though `src/` is unchanged. Both builds install the same hashed wheels without `.pyc`, but pip writes the build interpreter's path into console-script shebangs (`bin/fastapi`, ...) and their `RECORD` lines, so a workstation package never matches CI's byte for byte. CI's own builds do: two builds of the same commit produce the same files and the same `archive_file` hash, so an unchanged `main` plans empty.
+
+### Dependencies
+
+`src/requirements.in` holds the direct dependencies; `src/requirements.txt` is the fully pinned lock with hashes that both builds install (`--require-hashes`, no `--upgrade`), so a commit always packages the same wheels. After editing `requirements.in`, recompile with the command in the lock's header:
+
+```bash
+cd src && uv pip compile --generate-hashes --python-version 3.12 --python-platform x86_64-manylinux2014 requirements.in -o requirements.txt
+```
+
+The lock carries hashes for every published wheel, so `lambda_architecture = "arm64"` installs from it too. Dependabot's pip entry for `/src` updates the pair.
 
 ### Check what is live
 
@@ -169,22 +195,15 @@ gh run list -R kyleswiger/gemini-pr-reviewer --workflow deploy.yml --limit 3
 
 ### Manual apply (fallback, and for `cicd.tf` changes)
 
-Same commands as the bootstrap's first block. Use it for changes to `cicd.tf` (the CI roles cannot apply those), or when Actions is unavailable. If the apply rebuilt the package (any `src/` change), the workstation build differs from CI's in bytes (local `.pyc` files and console-script shebangs), so the next drift check reports the code hash until a CI deploy runs: follow up with `gh workflow run deploy.yml`.
-
-Afterwards, push a commit to (or reopen) any PR in a repo wired to the webhook and watch `aws logs tail /aws/lambda/gemini-pr-reviewer --follow --region us-east-1` until the `gemini-pr-review` status resolves.
-
-### One-time: move local state to S3
-
-State used to live only in `terraform/terraform.tfstate` on the machine that first applied. Run this once, **from that machine's checkout** (the one holding the `.tfstate` file), before anyone applies from elsewhere:
-
 ```bash
 cd ~/gemini-pr-reviewer/terraform
-terraform init -backend-config=backend.hcl -migrate-state   # answer "yes" to copy local state to S3
-terraform plan                                              # must show only the expected code/config changes, no creates of existing resources
-mv terraform.tfstate terraform.tfstate.pre-s3 && mv terraform.tfstate.backup terraform.tfstate.backup.pre-s3
+terraform init -backend-config=backend.hcl
+terraform plan -out=tfplan && terraform apply tfplan
 ```
 
-Keep the `.pre-s3` copies until a successful apply against the S3 state.
+Use it for changes to `cicd.tf` or to the execution role's existence or trust policy (the CI roles cannot apply those), or when Actions is unavailable. If the apply rebuilt the package (any `src/` change), the workstation build differs from CI's in shebang bytes, so the next drift check reports the code hash until a CI deploy runs: follow up with `gh workflow run deploy.yml`.
+
+Afterwards, push a commit to (or reopen) any PR in a repo wired to the webhook and watch `aws logs tail /aws/lambda/gemini-pr-reviewer --follow --region us-east-1` until the `gemini-pr-review` status resolves.
 
 ## Configuration
 
