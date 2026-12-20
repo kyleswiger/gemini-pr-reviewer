@@ -22,6 +22,11 @@ logger.setLevel(os.environ.get("LOG_LEVEL", "INFO"))
 
 _lambda_client = boto3.client("lambda")
 
+# Held back from the Lambda's remaining time when the async review starts, so
+# the watchdog in run_pr_review_pipeline can still write the `error` status
+# before Lambda kills the sandbox (a kill leaves the required check `pending`).
+STATUS_RESERVE_SECONDS = 20.0
+
 
 def verify_signature(payload: bytes, signature_header: str | None, secret: str) -> bool:
     """Constant-time verification of GitHub's X-Hub-Signature-256 header."""
@@ -163,6 +168,18 @@ def handler(event, context):
     """
     if isinstance(event, dict) and event.get("is_async_exec") is True:
         delivery = event.get("delivery", "unknown")
-        logger.info("Executing async PR review pipeline delivery=%s", delivery)
-        return _loop.run_until_complete(run_pr_review_pipeline(event))
+        timeout = _watchdog_seconds(context)
+        logger.info(
+            "Executing async PR review pipeline delivery=%s watchdog=%ss", delivery, timeout
+        )
+        # Always returns normally (see run_pr_review_pipeline), so Lambda's
+        # async retry never reprocesses this delivery.
+        return _loop.run_until_complete(run_pr_review_pipeline(event, timeout_seconds=timeout))
     return _mangum(event, context)
+
+
+def _watchdog_seconds(context) -> float | None:
+    get_remaining = getattr(context, "get_remaining_time_in_millis", None)
+    if get_remaining is None:
+        return None
+    return max(get_remaining() / 1000.0 - STATUS_RESERVE_SECONDS, 1.0)

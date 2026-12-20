@@ -1,6 +1,7 @@
 """Orchestrator for the Gemini PR review pipeline."""
 from __future__ import annotations
 
+import asyncio
 import logging
 from github import GitHubClient
 from gemini import GeminiClient, GeminiQuotaExhausted, GeminiUnavailable
@@ -8,18 +9,32 @@ from gemini import GeminiClient, GeminiQuotaExhausted, GeminiUnavailable
 logger = logging.getLogger()
 
 
-async def run_pr_review_pipeline(payload: dict) -> dict:
+async def run_pr_review_pipeline(payload: dict, timeout_seconds: float | None = None) -> dict:
     """Process a pull_request webhook payload and post review to GitHub.
 
     Wraps the pipeline so the `gemini-pr-review` commit status always resolves.
     The status reports whether a review *completed*, not whether Gemini liked
     the change — the gate is "an agentic review ran against this commit".
+
+    Never raises: every outcome is a final status plus a normal return. A raise
+    from the async self-invocation makes Lambda retry the whole delivery (twice
+    by default), which re-posted reviews and re-spent Gemini quota for one
+    webhook. Transient Gemini failures are retried *inside* GeminiClient
+    (backoff + model fallback, bounded by its deadlines) instead.
+
+    `timeout_seconds` is a watchdog: the Lambda handler passes what is left of
+    its own timeout minus a reserve, so a stuck pipeline still ends with an
+    `error` status instead of a Lambda kill that leaves the check `pending`.
     """
     repo = payload.get("repository", {}).get("full_name")
     sha = payload.get("pull_request", {}).get("head", {}).get("sha")
 
     try:
-        result = await _run_pr_review_pipeline(payload)
+        result = await asyncio.wait_for(_run_pr_review_pipeline(payload), timeout=timeout_seconds)
+    except asyncio.TimeoutError:
+        logger.error("PR review for %s@%s exceeded its %ss watchdog", repo, sha, timeout_seconds)
+        await _report_status(repo, sha, "error", "Review timed out; push a commit or redeliver to retry")
+        return {"success": False, "reason": "timeout"}
     except GeminiQuotaExhausted as exc:
         # Deliberately NOT re-raised. Lambda retries an async invocation twice,
         # and each retry re-runs every candidate model — against a per-day cap
@@ -36,9 +51,11 @@ async def run_pr_review_pipeline(payload: dict) -> dict:
         await _report_status(repo, sha, "error", exc.status_description)
         return {"success": False, "reason": "gemini_unavailable"}
     except Exception as exc:
+        # Not re-raised either (see docstring): the status already says the
+        # review failed, and a Lambda retry would only repeat the work.
         logger.exception("PR review pipeline failed for %s@%s", repo, sha)
         await _report_status(repo, sha, "error", f"Review failed: {type(exc).__name__}")
-        raise
+        return {"success": False, "reason": "exception", "error": type(exc).__name__}
 
     if result.get("success"):
         await _report_status(repo, sha, "success", _describe(result))

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 import sys
 import time
 import unittest
@@ -181,8 +182,18 @@ class DeadlineTests(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_default_budget_fits_lambda_timeout(self):
-        # The invariant itself: worst case Gemini wall-clock < Lambda timeout (120s).
-        self.assertLess(gemini.RETRY_BUDGET_SECONDS + gemini.REQUEST_TIMEOUT_SECONDS, 120)
+        # The invariant itself, against the deployed default rather than a
+        # copied number: Gemini's worst case + GitHub calls + the watchdog's
+        # status reserve must end before Lambda kills the sandbox.
+        tf = open(os.path.join(os.path.dirname(__file__), "..", "terraform", "variables.tf")).read()
+        match = re.search(
+            r'variable "lambda_timeout_seconds" \{.*?default\s*=\s*(\d+)', tf, re.DOTALL
+        )
+        lambda_timeout = int(match.group(1))
+        github_headroom = 30  # diff + files + review post + status, typically ~2s total
+        status_reserve = 20  # main.STATUS_RESERVE_SECONDS
+        budget = gemini.RETRY_BUDGET_SECONDS + gemini.REQUEST_TIMEOUT_SECONDS
+        self.assertLess(budget + github_headroom + status_reserve, lambda_timeout)
 
 
 @mock.patch.multiple(gemini, **FAST)

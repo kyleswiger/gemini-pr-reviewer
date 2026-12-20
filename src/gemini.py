@@ -31,7 +31,14 @@ FALLBACK_MODELS = [
 # Total wall-clock we will spend sleeping between retries. Must stay well
 # under the Lambda timeout — see the timeout invariant in CLAUDE.md.
 RETRY_BUDGET_SECONDS = float(os.environ.get("GEMINI_RETRY_BUDGET_SECONDS", "45"))
-REQUEST_TIMEOUT_SECONDS = 45.0
+# generateContent is not streamed: nothing arrives until the whole review is
+# written, so httpx's *read* timeout is really a cap on generation time. At 45s
+# a thinking model on a large diff routinely hit ReadTimeout after Google had
+# already done the work; 90s fits observed generation times. Worst case for all
+# Gemini work is RETRY_BUDGET + REQUEST_TIMEOUT = 135s, well inside the 240s
+# Lambda timeout (terraform/variables.tf) — see the invariant in CLAUDE.md.
+REQUEST_TIMEOUT_SECONDS = float(os.environ.get("GEMINI_REQUEST_TIMEOUT_SECONDS", "90"))
+CONNECT_TIMEOUT_SECONDS = 10.0
 MAX_ATTEMPTS_PER_MODEL = 4
 
 _DURATION_RE = re.compile(r"^([0-9.]+)s$")
@@ -265,9 +272,8 @@ class GeminiClient:
         deadline = loop.time() + RETRY_BUDGET_SECONDS
         hard_deadline = deadline + REQUEST_TIMEOUT_SECONDS
 
-        async with httpx.AsyncClient(
-            timeout=REQUEST_TIMEOUT_SECONDS, transport=self._transport
-        ) as client:
+        timeout = httpx.Timeout(REQUEST_TIMEOUT_SECONDS, connect=CONNECT_TIMEOUT_SECONDS)
+        async with httpx.AsyncClient(timeout=timeout, transport=self._transport) as client:
             for i, model in enumerate(candidates):
                 if hard_deadline - loop.time() < MIN_REQUEST_SECONDS:
                     skipped = candidates[i:]

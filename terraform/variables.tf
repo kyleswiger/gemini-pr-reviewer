@@ -33,9 +33,13 @@ variable "lambda_architecture" {
 }
 
 variable "lambda_timeout_seconds" {
-  description = "Lambda timeout for PR diff processing and Gemini review generation. Must exceed the Gemini client timeout (45s) plus GEMINI_RETRY_BUDGET_SECONDS (45s)."
+  description = "Lambda timeout for PR diff processing and Gemini review generation. Must exceed the Gemini request timeout (90s) + GEMINI_RETRY_BUDGET_SECONDS (45s) + GitHub calls + the 20s status reserve in main.py."
   type        = number
-  default     = 120
+  default     = 240
+  validation {
+    condition     = var.lambda_timeout_seconds >= 180 && var.lambda_timeout_seconds <= 900
+    error_message = "lambda_timeout_seconds must be 180-900: the Gemini budget alone is 135s, plus GitHub calls and the 20s status reserve."
+  }
 }
 
 variable "gemini_model" {
