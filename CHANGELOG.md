@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.1.0](https://github.com/kyleswiger/gemini-pr-reviewer/compare/v1.0.3...v1.1.0) (2026-12-21)
+
+
+### Features
+
+* deploy on merge to main via OIDC, plus weekly drift check ([#26](https://github.com/kyleswiger/gemini-pr-reviewer/issues/26)) ([8c33b9f](https://github.com/kyleswiger/gemini-pr-reviewer/commit/8c33b9fa1337f4bb45ad96360607d85bb4f0762d))
+
 ## [1.0.3](https://github.com/kyleswiger/gemini-pr-reviewer/compare/v1.0.2...v1.0.3) (2026-12-20)
 
 
