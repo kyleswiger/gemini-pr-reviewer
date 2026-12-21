@@ -1,0 +1,215 @@
+# Continuous deploy: every merge to main that touches the Lambda or its
+# Terraform is planned and applied by CI, so main and the live function cannot
+# drift apart for months again (they did: Aug 29 -> Dec 2026).
+#
+# Gate: the job declares `environment: prod`, whose required reviewer (the
+# owner) must approve before GitHub mints the OIDC token the deploy role
+# trusts (terraform/cicd.tf). Nothing reaches AWS unattended.
+#
+# Inert until bootstrapped: the preflight job fails with instructions while
+# the AWS_DEPLOY_ROLE_ARN repository variable is unset (README "Deploying").
+#
+# Public repo, so nothing deployment-specific is committed here: the role ARN
+# comes from a repository variable, and the account id is masked in logs.
+name: deploy
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "src/**"
+      - "terraform/**"
+      - ".github/workflows/deploy.yml"
+      - ".github/actions/build-lambda-package/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write # mint the OIDC token for configure-aws-credentials
+
+env:
+  AWS_REGION: us-east-1
+  FUNCTION_NAME: gemini-pr-reviewer # var.project_name default
+
+jobs:
+  preflight:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require the deploy role variable
+        env:
+          ROLE_ARN: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+        run: |
+          if [ -z "$ROLE_ARN" ]; then
+            msg="AWS_DEPLOY_ROLE_ARN is not set, so nothing was deployed. Bootstrap once: README \"Deploying\" (terraform apply, then gh variable set AWS_DEPLOY_ROLE_ARN)."
+            echo "::error::$msg"
+            echo "### Deploy skipped: not bootstrapped" >> "$GITHUB_STEP_SUMMARY"
+            echo "$msg" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
+  deploy:
+    needs: preflight
+    runs-on: ubuntu-latest
+    environment: prod
+    # One deploy at a time, never cancelled mid-apply: killing terraform apply
+    # leaves a held lock and a half-updated function. Held across the
+    # approval wait too, so merges queue (GitHub keeps only the newest pending
+    # run, which deploys the newest main).
+    concurrency:
+      group: deploy-prod
+      cancel-in-progress: false
+    defaults:
+      run:
+        working-directory: terraform
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Record start time
+        run: echo "DEPLOY_STARTED_AT=$(date -u +%s)" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12" # matches lambda_runtime
+
+      # main can hold a merge whose PR checks ran against an older base.
+      # Credentials are not configured yet at this point.
+      - name: Unit tests
+        working-directory: .
+        run: |
+          python -m pip install --quiet -r src/requirements.txt
+          python -m unittest discover -s tests
+
+      - uses: ./.github/actions/build-lambda-package
+
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: "1.9.6" # same as ci.yml and the existing state
+          terraform_wrapper: false # plain stdout for `terraform show -json`
+
+      - name: Assume the deploy role
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          role-session-name: gha-deploy-${{ github.run_id }}
+          mask-aws-account-id: true
+
+      - name: terraform init
+        run: terraform init -input=false -backend-config=backend.hcl
+
+      # webhook_url is a sensitive output, but plan/show can still print the
+      # function URL as a resource attribute. Mask it before anything runs.
+      # (The account id is masked by configure-aws-credentials.)
+      - name: Mask the function URL
+        run: |
+          url="$(terraform output -raw webhook_url 2>/dev/null || true)"
+          if [ -n "$url" ]; then
+            echo "::add-mask::$url"
+            echo "::add-mask::${url#https://}"
+          fi
+
+      - name: terraform plan
+        run: |
+          set -euo pipefail
+          terraform plan -input=false -lock-timeout=300s -no-color -out=tfplan
+          terraform show -json tfplan > plan.json
+
+      - name: terraform apply
+        run: terraform apply -input=false -lock-timeout=300s -no-color tfplan
+
+      # A green apply is not proof the function runs the code this commit
+      # built. Compare the live CodeSha256 with the zip archive_file produced,
+      # and when the plan touched the function, require LastModified to be
+      # from this run.
+      - name: Verify the live function
+        run: |
+          set -euo pipefail
+          aws lambda wait function-updated-v2 --function-name "$FUNCTION_NAME"
+          read -r live_sha last_modified < <(aws lambda get-function-configuration \
+            --function-name "$FUNCTION_NAME" \
+            --query '[CodeSha256, LastModified]' --output text)
+          built_sha="$(openssl dgst -sha256 -binary .build/lambda.zip | base64 -w0)"
+          fn_changed="$(jq -r '[(.resource_changes // [])[]
+              | select(.address == "aws_lambda_function.webhook")
+              | .change.actions[] | select(. != "no-op")] | length > 0' plan.json)"
+          counts="$(jq -r '[(.resource_changes // [])[].change.actions | join("/")]
+              | map(select(. != "no-op" and . != "read"))
+              | group_by(.) | map("\(length) \(.[0])") | join(", ")' plan.json)"
+          modified_epoch="$(date -u -d "$last_modified" +%s)"
+
+          {
+            echo "### Deployed ${GITHUB_SHA::7} to prod"
+            echo ""
+            echo "| | |"
+            echo "|---|---|"
+            echo "| Plan | ${counts:-no changes} |"
+            echo "| Function changed by plan | ${fn_changed} |"
+            echo "| Live CodeSha256 | \`${live_sha}\` |"
+            echo "| Built package sha256 | \`${built_sha}\` |"
+            echo "| LastModified | ${last_modified} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          fail=0
+          if [ "$live_sha" != "$built_sha" ]; then
+            echo "::error::Live CodeSha256 ${live_sha} != built package ${built_sha}: the function is not running this commit's code."
+            fail=1
+          fi
+          if [ "$fn_changed" = "true" ] && [ "$modified_epoch" -lt "$DEPLOY_STARTED_AT" ]; then
+            echo "::error::The plan changed the function, but LastModified (${last_modified}) predates this run."
+            fail=1
+          fi
+          if [ "$fail" -ne 0 ]; then
+            echo "**Verification FAILED** — see the step log." >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          echo "**Verified:** the live function runs the package built from this commit." >> "$GITHUB_STEP_SUMMARY"
+
+      # The hash check proves which bytes are deployed, not that they run.
+      # Invoke the function with two Function-URL-shaped events that are
+      # answered without touching GitHub or Gemini:
+      #   GET /healthz              -> 200: the package imports, Mangum routes.
+      #   unsigned POST /webhook    -> 401: the webhook secret loads from SSM
+      #                                (a failed read is 500) and the HMAC gate
+      #                                rejects an unsigned body.
+      # An import/init error sets FunctionError; any other status fails too.
+      - name: Liveness check
+        run: |
+          set -euo pipefail
+          event() { # method path body
+            jq -cn --arg m "$1" --arg p "$2" --arg b "$3" '{
+              version: "2.0", routeKey: "$default", rawPath: $p, rawQueryString: "",
+              headers: {"content-type": "application/json",
+                        "x-github-event": "ping", "x-github-delivery": "ci-liveness"},
+              requestContext: {http: {method: $m, path: $p, protocol: "HTTP/1.1",
+                                      sourceIp: "127.0.0.1", userAgent: "deploy-liveness"},
+                               domainName: "ci.invalid", stage: "$default", requestId: "ci-liveness",
+                               routeKey: "$default", accountId: "anonymous", apiId: "ci",
+                               time: "", timeEpoch: 0},
+              body: $b, isBase64Encoded: false}'
+          }
+          check() { # name expected-status event-json
+            local name="$1" want="$2" fn_error got
+            fn_error="$(aws lambda invoke --function-name "$FUNCTION_NAME" \
+              --cli-binary-format raw-in-base64-out --payload "$3" \
+              --query 'FunctionError' --output text "/tmp/liveness-$name.json")"
+            if [ "$fn_error" != "None" ]; then
+              echo "::error::$name: FunctionError=$fn_error: $(head -c 2000 "/tmp/liveness-$name.json")"
+              echo "| $name | FunctionError ($fn_error) |" >> "$GITHUB_STEP_SUMMARY"
+              return 1
+            fi
+            got="$(jq -r '.statusCode // "none"' "/tmp/liveness-$name.json")"
+            echo "| $name | HTTP $got (want $want) |" >> "$GITHUB_STEP_SUMMARY"
+            if [ "$got" != "$want" ]; then
+              echo "::error::$name returned HTTP $got, want $want: $(jq -c '.body' "/tmp/liveness-$name.json" || true)"
+              return 1
+            fi
+          }
+          { echo ""; echo "| Liveness | Result |"; echo "|---|---|"; } >> "$GITHUB_STEP_SUMMARY"
+          rc=0
+          check healthz 200 "$(event GET /healthz '')" || rc=1
+          check unsigned-webhook 401 "$(event POST /webhook '{"zen":"deploy liveness check"}')" || rc=1
+          if [ "$rc" -ne 0 ]; then
+            echo "**Liveness FAILED** — the deployed function does not serve requests correctly." >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          echo "**Live:** imports, routes, reads its secret, and rejects unsigned webhooks." >> "$GITHUB_STEP_SUMMARY"

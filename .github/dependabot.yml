@@ -36,7 +36,10 @@ updates:
       - dependency-name: hashicorp/aws
         update-types: ["version-update:semver-major"]
 
-  # The Lambda's runtime dependencies, installed by pip at apply time.
+  # The Lambda's runtime dependencies. requirements.in is the input and
+  # requirements.txt the hashed lock compiled from it (`uv pip compile`, command
+  # in the lock's header); Dependabot treats the pair as a pip-compile set and
+  # updates both. Every bump changes the package, so it deploys on merge.
   - package-ecosystem: pip
     directory: /src
     schedule:

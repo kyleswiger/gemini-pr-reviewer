@@ -1,0 +1,69 @@
+# Pre-builds terraform/.build/package the way null_resource.lambda_build in
+# terraform/lambda.tf does, and sets up the job so Terraform's own rebuild
+# (local-exec, `pip` from PATH) produces the same bytes.
+#
+# Why it exists: a fresh checkout has no terraform/.build. When src/ is
+# unchanged the null_resource does not re-run, so archive_file would read a
+# missing directory at plan time. Building it here first lets plan hash the
+# package; when src/ did change, the null_resource rebuilds it during apply
+# in this same environment.
+#
+# Why two runs of the same commit produce identical bytes (verified locally:
+# two builds, identical file trees and identical archive_file hashes):
+#   - src/requirements.txt is a fully pinned lock with hashes, installed with
+#     --require-hashes and without --upgrade: the same wheels every time.
+#   - --no-compile: every .pyc embeds the random temp dir pip installs
+#     through, so compiled builds never match. The 3.12 runtime compiles in
+#     memory on cold start (local builds' .pyc were for the local Python and
+#     never used anyway).
+#   - pip writes console-script shebangs (bin/fastapi, ...) with the build
+#     interpreter's path. A venv at a fixed path keeps that constant across
+#     Python patch releases on the runner. (A workstation build differs here,
+#     so it is not byte-identical to CI's.)
+#   - archive_file ignores mtimes and keeps file modes; runner umask is 022.
+#
+# KEEP THE pip COMMAND IN SYNC with null_resource.lambda_build in lambda.tf.
+# Requires a Python 3.12 on PATH (actions/setup-python) to create the venv.
+name: Build Lambda package
+description: Pre-build terraform/.build/package reproducibly and export the build environment.
+runs:
+  using: composite
+  steps:
+    - name: Fixed-path build venv
+      shell: bash
+      run: |
+        set -euo pipefail
+        venv="${RUNNER_TEMP}/lambda-build-venv"
+        python -m venv "$venv"
+        echo "$venv/bin" >> "$GITHUB_PATH"
+        echo "PIP_DISABLE_PIP_VERSION_CHECK=1" >> "$GITHUB_ENV"
+
+    - name: Build terraform/.build/package
+      shell: bash
+      run: |
+        set -euo pipefail
+        # Terraform's local-exec resolves `pip` from PATH too; both must be
+        # the venv's.
+        if [ "$(command -v pip)" != "${RUNNER_TEMP}/lambda-build-venv/bin/pip" ]; then
+          echo "::error::pip resolves to $(command -v pip), not the build venv" >&2
+          exit 1
+        fi
+        src_dir="${GITHUB_WORKSPACE}/src"
+        build_dir="${GITHUB_WORKSPACE}/terraform/.build"
+        rm -rf "${build_dir}/package"
+        mkdir -p "${build_dir}/package"
+        pip install \
+          --platform manylinux2014_x86_64 \
+          --target "${build_dir}/package" \
+          --implementation cp \
+          --python-version 3.12 \
+          --only-binary=:all: \
+          --require-hashes \
+          --no-compile \
+          --quiet \
+          -r "${src_dir}/requirements.txt"
+        cp "${src_dir}"/*.py "${build_dir}/package/"
+        if find "${build_dir}/package" -name '*.pyc' | grep -q .; then
+          echo "::error::package contains .pyc files, so builds are not reproducible" >&2
+          exit 1
+        fi

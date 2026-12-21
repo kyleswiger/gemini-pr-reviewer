@@ -1,5 +1,11 @@
 # -----------------------------------------------------------------------------
 # Package the Lambda: install deps into a staging dir, layer in source, zip.
+#
+# requirements.txt is a fully pinned, hashed lock compiled from requirements.in
+# (header has the command), so the same commit always packages the same
+# wheels. --no-compile: .pyc files embed pip's random temp dir, which made
+# every build's bytes differ. CI runs the same command
+# (.github/actions/build-lambda-package) — keep the two in sync.
 # -----------------------------------------------------------------------------
 resource "null_resource" "lambda_build" {
   triggers = {
@@ -18,7 +24,8 @@ resource "null_resource" "lambda_build" {
         --implementation cp \
         --python-version 3.12 \
         --only-binary=:all: \
-        --upgrade \
+        --require-hashes \
+        --no-compile \
         --quiet \
         -r "${local.src_dir}/requirements.txt"
       cp "${local.src_dir}"/*.py "${local.build_dir}/package/"
