@@ -49,7 +49,7 @@ async def _set_pending_status(payload: dict, delivery: str) -> None:
             repo=repo,
             sha=sha,
             state="pending",
-            description="Gemini is reviewing this pull request…",
+            description="Automated review in progress…",
         )
     except Exception:
         # Includes RuntimeError from an unavailable GitHub token. Never let a

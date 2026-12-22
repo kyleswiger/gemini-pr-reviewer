@@ -195,6 +195,30 @@ class DeadlineTests(unittest.IsolatedAsyncioTestCase):
         status_reserve = 20  # main.STATUS_RESERVE_SECONDS
         budget = gemini.RETRY_BUDGET_SECONDS + gemini.REQUEST_TIMEOUT_SECONDS
         self.assertLess(budget + github_headroom + status_reserve, lambda_timeout)
+        # With a fallback provider configured, the first one gives up time but
+        # must still fit one full-length Gemini request.
+        first = lambda_timeout - status_reserve - reviewer.POST_RESERVE_SECONDS - reviewer.FALLBACK_RESERVE_SECONDS
+        self.assertGreater(first - 10, gemini.REQUEST_TIMEOUT_SECONDS)  # 10: diff + file list
+        # The reserve has to do the same when Gemini is the fallback.
+        self.assertGreater(reviewer.FALLBACK_RESERVE_SECONDS, gemini.REQUEST_TIMEOUT_SECONDS)
+
+    async def test_time_budget_shortens_the_default_budget(self):
+        router = _Router({m: _hang for m in ("m1", "m2")})
+        with mock.patch.multiple(
+            gemini, RETRY_BUDGET_SECONDS=5.0, REQUEST_TIMEOUT_SECONDS=5.0, MIN_REQUEST_SECONDS=0.05
+        ):
+            start = time.monotonic()
+            with self.assertRaises(gemini.GeminiUnavailable) as ctx:
+                await _client(router, ["m1", "m2"]).generate_review("t", "b", "f", "d", time_budget=0.2)
+        self.assertLess(time.monotonic() - start, 1.0)
+        self.assertEqual(ctx.exception.skipped, ["m2"])
+
+    async def test_no_time_at_all_calls_nothing(self):
+        router = _Router({})
+        with self.assertRaises(gemini.GeminiUnavailable) as ctx:
+            await _client(router, ["m1"]).generate_review("t", "b", "f", "d", time_budget=0.0)
+        self.assertEqual(router.calls, [])
+        self.assertEqual(ctx.exception.status_description, "Gemini not tried: no time left")
 
 
 @mock.patch.multiple(gemini, **FAST)

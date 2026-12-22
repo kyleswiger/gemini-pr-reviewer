@@ -142,6 +142,9 @@ resource "aws_lambda_function" "webhook" {
       LOG_LEVEL              = "INFO"
       GEMINI_MODEL           = var.gemini_model
       GEMINI_FALLBACK_MODELS = join(",", var.gemini_fallback_models)
+      REVIEW_PROVIDER        = var.review_provider
+      CLAUDE_MODEL           = var.claude_model
+      CLAUDE_REVIEW_EFFORT   = var.claude_effort
     }
   }
 

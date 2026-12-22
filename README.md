@@ -7,6 +7,7 @@ Current solutions like Gemini Code Assist can be slow or rely on older model ver
 
 ## Features
 *   **Latest Gemini Models:** Bring your own API key to utilize the bleeding-edge Google AI models.
+*   **Claude as a second provider (optional):** With a Claude API key, a Gemini quota error or outage falls back to Claude instead of failing the check. Claude can also be the primary reviewer.
 *   **Cursor/Claude Optimized:** Reviews are formatted specifically to be easily parsed and applied by your local AI IDE.
 *   **Serverless & Cheap:** Runs on AWS Lambda. You only pay for the milliseconds it takes to run, leveraging AWS's generous free tier. No persistent servers required.
 *   **Secure:** Built for public release. Secrets are fetched securely at runtime via AWS SSM or Secrets Manager. Webhook payloads are strictly verified.
@@ -29,6 +30,12 @@ GitHub ──webhook──▶ Lambda Function URL ──▶ FastAPI (Mangum) ─
 ```
 src/              Lambda source (FastAPI + Mangum)
   main.py         POST /webhook handler + signature verification
+  reviewer.py     pipeline: fetch diff, pick a provider, post review + status
+  gemini.py       Gemini client (model fallback, retries)
+  claude.py       Claude client (anthropic SDK)
+  review_prompt.py instructions both providers share
+  ssm_secrets.py  SSM reads
+  github.py       GitHub REST client
   requirements.in  direct dependencies
   requirements.txt pinned + hashed lock (uv pip compile)
 terraform/        IaC for the Lambda, IAM, Function URL, log group
@@ -105,6 +112,20 @@ aws logs tail /aws/lambda/gemini-pr-reviewer --follow --region us-east-1
 ```
 
 Expected: `received github event=pull_request action=opened delivery=<uuid>` and GitHub showing a 200 response within a few hundred ms.
+
+### 5. Add Claude (optional)
+
+Create an API key in the [Claude Console](https://platform.claude.com/) organization that holds your credits (for a Max plan: the organization linked under claude.ai Settings > Billing > API credits). Use a dedicated workspace with a monthly spend limit, so the reviewer cannot use up the balance other projects share. Then store the key:
+
+```bash
+aws ssm put-parameter \
+  --name /gemini-pr-reviewer/anthropic_api_key \
+  --type SecureString \
+  --value "<key>" \
+  --region us-east-1
+```
+
+That is the on switch; no deploy is needed once this code is live. Delete the parameter to turn Claude off (warm Lambdas keep a cached key until they recycle). See [Review providers](#review-providers).
 
 ## Deploying
 
@@ -215,7 +236,43 @@ All defaults live in `terraform/variables.tf`. Override via `-var` or a `terrafo
 | `lambda_architecture` | `x86_64` | Set to `arm64` for cheaper Graviton runs. |
 | `lambda_memory_mb` | `512` | More memory also means more CPU — bump if cold starts lag. |
 | `lambda_timeout_seconds` | `240` | Must cover the Gemini budget (90s request timeout + 45s retry budget) plus GitHub calls and a 20s reserve for the final status. |
+| `review_provider` | `gemini` | Who reviews first: `gemini` or `claude`. |
+| `claude_model` | `claude-opus-5-6` | Any Claude API model id. |
+| `claude_effort` | `medium` | `low` to `max`. Higher finds more, costs more and takes longer. |
 | `log_retention_days` | `14` | CloudWatch retention. |
+
+### Review providers
+
+| `REVIEW_PROVIDER` | Claude key in SSM | Behaviour |
+|---|---|---|
+| `gemini` (default) | no | Gemini only |
+| `gemini` | yes | Gemini; Claude when Gemini fails for any reason |
+| `claude` | yes | Claude; Gemini when Claude fails for any reason |
+| `claude` | no | Gemini, with a note in the review that the Claude key is missing |
+
+"Any reason" covers quota, outages, dropped connections, timeouts, refusals, incomplete reviews and an empty credit balance. It also covers mistakes that will not fix themselves, such as a revoked key or a retired model. Those reviews keep passing the check on the second provider, so look at the "Fallback review" line: with Gemini first, every such review spends Claude credits.
+
+The review names the model that wrote it and, after a fallback, why the first provider was skipped. The commit status stays `gemini-pr-review` whoever reviews. If both providers fail, the status is `error` and names both reasons, shortened to fit GitHub's 140 characters; the log has them in full.
+
+The Lambda reads these environment variables. Terraform sets the first three; the rest have defaults in the code.
+
+| Variable | Default | Notes |
+|---|---|---|
+| `REVIEW_PROVIDER` | `gemini` | From `review_provider`. |
+| `CLAUDE_MODEL` | `claude-opus-5-6` | From `claude_model`. |
+| `CLAUDE_REVIEW_EFFORT` | `medium` | From `claude_effort`. |
+| `CLAUDE_MAX_OUTPUT_TOKENS` | `16000` | Covers thinking and the review, so it caps the cost of one review. |
+| `CLAUDE_REQUEST_TIMEOUT_SECONDS` | `180` | Upper limit; the time left in the Lambda usually applies first. |
+| `REVIEW_FALLBACK_RESERVE_SECONDS` | `100` | Time kept for the second provider while the first one runs. |
+
+Every Claude attempt that returns usage logs one JSON line. To measure credit use, run this in CloudWatch Logs Insights on `/aws/lambda/gemini-pr-reviewer`:
+
+```
+filter event = "claude_usage"
+| stats sum(input_tokens), sum(output_tokens), count(*) by model, bin(1d)
+```
+
+Requests that time out are billed but return no usage, so the Console's Cost page is the authority. The log group keeps `log_retention_days` (14 by default).
 
 ## Roadmap
 
