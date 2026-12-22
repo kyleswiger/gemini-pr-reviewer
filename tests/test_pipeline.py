@@ -1,4 +1,5 @@
 """End-to-end pipeline + Lambda handler behaviour with GitHub and Gemini stubbed.
+No Claude key is configured here; test_claude.py covers the two-provider paths.
 
 Covers: one delivery is processed once (the pipeline never raises, so Lambda's
 async retry has nothing to retry), the 503 -> fallback model path through the
@@ -92,14 +93,17 @@ class PipelineTests(unittest.IsolatedAsyncioTestCase):
     async def _run(self, gh: FakeGitHub, gemini_handler=_ok, timeout=None):
         factory, calls = _gemini_factory(gemini_handler)
         with mock.patch.object(reviewer, "GitHubClient", gh), \
-                mock.patch.object(reviewer, "GeminiClient", factory):
+                mock.patch.object(reviewer, "GeminiClient", factory), \
+                mock.patch.object(reviewer, "get_anthropic_api_key", return_value=None):
             result = await reviewer.run_pr_review_pipeline(dict(PAYLOAD), timeout_seconds=timeout)
         return result, calls
 
     async def test_success_posts_review_and_success_status(self):
         gh = FakeGitHub()
         result, calls = await self._run(gh)
-        self.assertEqual(result, {"success": True, "review_id": 99})
+        self.assertEqual(
+            result, {"success": True, "review_id": 99, "provider": "Gemini", "model": "primary"}
+        )
         self.assertEqual(calls, ["primary"])
         self.assertEqual(len(gh.reviews), 1)
         self.assertTrue(gh.reviews[0].endswith(REVIEW))
