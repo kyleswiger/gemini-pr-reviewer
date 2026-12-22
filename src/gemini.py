@@ -6,6 +6,7 @@ import logging
 import os
 import re
 import httpx
+from review_prompt import REQUIRED_REVIEW_MARKER, SYSTEM_PROMPT, build_user_content, clip_status
 from ssm_secrets import get_gemini_api_key
 
 logger = logging.getLogger()
@@ -46,10 +47,6 @@ MAX_ATTEMPTS_PER_MODEL = 4
 # (finishReason MAX_TOKENS) — the fragment reviews of issue #15.
 MAX_OUTPUT_TOKENS = int(os.environ.get("GEMINI_MAX_OUTPUT_TOKENS", "8192"))
 
-# SYSTEM_PROMPT requires this heading. A response without it is not the
-# formatted review (a fragment, or reasoning text), whatever finishReason says.
-REQUIRED_REVIEW_MARKER = "executive summary"
-
 _DURATION_RE = re.compile(r"^([0-9.]+)s$")
 
 
@@ -57,8 +54,6 @@ _DURATION_RE = re.compile(r"^([0-9.]+)s$")
 # before the hard deadline — it could not plausibly finish, and starting it
 # only turns "no review" into "no review, later".
 MIN_REQUEST_SECONDS = 10.0
-
-STATUS_DESCRIPTION_MAX = 140  # GitHub truncates commit status descriptions here
 
 
 class _ModelUnavailable(Exception):
@@ -109,6 +104,7 @@ class GeminiUnavailable(RuntimeError):
         self.failures = failures
         self.skipped = skipped or []
         self.status_description = _describe_failures(failures, self.skipped)
+        self.short_description = _describe_kinds(failures)
         super().__init__(self.status_description)
 
 
@@ -122,7 +118,9 @@ class GeminiIncomplete(GeminiUnavailable):
 
 
 def _describe_failures(failures: list[_ModelUnavailable], skipped: list[str]) -> str:
-    models = ", ".join(f.model for f in failures) or "none"
+    if not failures:
+        return clip_status("Gemini not tried: no time left")
+    models = ", ".join(f.model for f in failures)
     kinds = {f.kind for f in failures}
     if kinds == {"quota"}:
         waits = [f.retry_after for f in failures if f.retry_after]
@@ -140,9 +138,15 @@ def _describe_failures(failures: list[_ModelUnavailable], skipped: list[str]) ->
         text = "Gemini failed: " + ", ".join(f"{f.model} {f.label}" for f in failures)
     if skipped:
         text += f"; no time left for {', '.join(skipped)}"
-    if len(text) > STATUS_DESCRIPTION_MAX:
-        text = text[: STATUS_DESCRIPTION_MAX - 1] + "\u2026"
-    return text
+    return clip_status(text)
+
+
+def _describe_kinds(failures: list[_ModelUnavailable]) -> str:
+    """The failure without the model list, for when it shares a status
+    description with the other provider's failure."""
+    if not failures:
+        return "Gemini not tried"
+    return f"Gemini failed: {'/'.join(dict.fromkeys(f.label for f in failures))}"
 
 
 def _error_details(body: dict) -> list[dict]:
@@ -187,45 +191,6 @@ def _json_or_empty(resp: httpx.Response) -> dict:
     return body if isinstance(body, dict) else {}
 
 
-SYSTEM_PROMPT = """You are Gemini PR Reviewer, an expert AI staff software engineer and code reviewer.
-Your mission is to perform a thorough, constructive, and highly actionable code review for a GitHub Pull Request.
-
-Target Audience for Review:
-The developer and AI coding assistants (e.g. Cursor, Claude, Antigravity). Your review must provide clear explanations AND structured, copy-pasteable instructions for an AI assistant to apply all recommended changes automatically.
-
-Review Criteria:
-1. Correctness & Logic: Check for subtle bugs, race conditions, edge-case failures, unhandled exceptions.
-2. Architecture & Design: Clean abstractions, proper error handling, alignment with project patterns.
-3. Security & Data Protection: No hardcoded secrets, input sanitization, OWASP top 10 compliance.
-4. Performance & Efficiency: Unnecessary DB queries, allocations, blocking I/O on async loops.
-
-Formatting Requirements for Your Response:
-Structure your response in Markdown with these exact sections:
-
-### 📌 Executive Summary
-A concise 2-3 sentence overview of the pull request changes, overall risk assessment, and key strengths.
-
-### 🔍 Key Findings & Assessment
-Categorize findings by severity:
-- 🔴 **Critical / Blockers** (Bugs, security risks, breaking changes)
-- 🟡 **Improvements & Suggestions** (Refactoring, edge cases, performance)
-- 🟢 **Positives** (Well-written code, good patterns)
-
-### 📝 Detailed File-by-File Review
-For each modified file where changes are suggested, explain the context, the issue, and show proposed edits with standard diff syntax (`diff`) or code blocks.
-
-### 🤖 AI Assistant Copy-Paste Directive
-Include a dedicated section formatted as a blockquote / checklist that a developer can copy-paste directly into Cursor / Claude / Antigravity to automatically execute all approved modifications.
-Example format:
-```markdown
-<PR_REVIEW_ACTIONS>
-- [ ] Task 1: Fix edge case in `path/to/file.py` line XX. Replace function Y with Z.
-- [ ] Task 2: Refactor DB query in `path/to/db.py` to use parameterized queries.
-</PR_REVIEW_ACTIONS>
-```
-"""
-
-
 class GeminiClient:
     def __init__(
         self,
@@ -238,6 +203,7 @@ class GeminiClient:
         self.model = model
         self.fallback_models = FALLBACK_MODELS if fallback_models is None else fallback_models
         self._transport = transport  # tests inject httpx.MockTransport here
+        self.used_model: str | None = None  # the candidate that wrote the review
 
     async def generate_review(
         self,
@@ -245,28 +211,14 @@ class GeminiClient:
         pr_body: str,
         files_summary: str,
         diff_content: str,
+        time_budget: float | None = None,
     ) -> str:
-        """Call Gemini API to generate a code review for a PR diff."""
-        # Truncate diff if extremely large to fit token context comfortably
-        max_diff_len = 80_000
-        truncated_diff = diff_content[:max_diff_len]
-        if len(diff_content) > max_diff_len:
-            truncated_diff += f"\n\n... [Diff truncated at {max_diff_len} chars out of {len(diff_content)} total chars]"
+        """Call Gemini API to generate a code review for a PR diff.
 
-        user_content = f"""
-## Pull Request Details
-**Title:** {pr_title}
-**Description:**
-{pr_body or 'No description provided.'}
-
-## Changed Files Summary
-{files_summary}
-
-## Unified Diff
-```diff
-{truncated_diff}
-```
-"""
+        `time_budget` (seconds) can only shorten the default budget: the
+        reviewer passes one to keep time for the other provider.
+        """
+        user_content = build_user_content(pr_title, pr_body, files_summary, diff_content)
 
         payload = {
             "contents": [
@@ -291,9 +243,14 @@ class GeminiClient:
         # Timeout invariant (CLAUDE.md): Lambda timeout > client timeout + retry
         # budget. `deadline` bounds retry sleeps, as before; `hard_deadline`
         # bounds every request, so all Gemini work — across every candidate —
-        # ends within RETRY_BUDGET_SECONDS + REQUEST_TIMEOUT_SECONDS.
-        deadline = loop.time() + RETRY_BUDGET_SECONDS
-        hard_deadline = deadline + REQUEST_TIMEOUT_SECONDS
+        # ends within RETRY_BUDGET_SECONDS + REQUEST_TIMEOUT_SECONDS. A shorter
+        # `time_budget` comes out of the retry sleeps first, so one full-length
+        # request still fits for as long as possible.
+        budget = RETRY_BUDGET_SECONDS + REQUEST_TIMEOUT_SECONDS
+        if time_budget is not None:
+            budget = min(budget, time_budget)
+        hard_deadline = loop.time() + budget
+        deadline = hard_deadline - REQUEST_TIMEOUT_SECONDS
 
         timeout = httpx.Timeout(REQUEST_TIMEOUT_SECONDS, connect=CONNECT_TIMEOUT_SECONDS)
         async with httpx.AsyncClient(timeout=timeout, transport=self._transport) as client:
@@ -306,9 +263,11 @@ class GeminiClient:
                     break
                 logger.info("Calling Gemini API (%s) for PR analysis...", model)
                 try:
-                    return await self._generate(
+                    review = await self._generate(
                         client, model, payload, deadline, hard_deadline
                     )
+                    self.used_model = model
+                    return review
                 except _ModelUnavailable as exc:
                     failures.append(exc)
                     logger.warning(

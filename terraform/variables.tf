@@ -33,7 +33,7 @@ variable "lambda_architecture" {
 }
 
 variable "lambda_timeout_seconds" {
-  description = "Lambda timeout for PR diff processing and Gemini review generation. Must exceed the Gemini request timeout (90s) + GEMINI_RETRY_BUDGET_SECONDS (45s) + GitHub calls + the 20s status reserve in main.py."
+  description = "Lambda timeout for PR diff processing and review generation. Must exceed the Gemini request timeout (90s) + GEMINI_RETRY_BUDGET_SECONDS (45s) + GitHub calls + the 20s status reserve in main.py. With a Claude key configured, reviewer.py splits the same time so the second provider keeps 100s."
   type        = number
   default     = 240
   validation {
@@ -56,6 +56,32 @@ variable "gemini_fallback_models" {
   description = "Models tried, in order, once the primary model's quota is exhausted. Each is its own free-tier bucket."
   type        = list(string)
   default     = ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]
+}
+
+variable "review_provider" {
+  description = "Provider that reviews first. The other one steps in when it is unavailable. Claude needs the SSM SecureString <ssm_parameter_prefix>/anthropic_api_key, created by hand; without it only Gemini runs."
+  type        = string
+  default     = "gemini"
+  validation {
+    condition     = contains(["gemini", "claude"], var.review_provider)
+    error_message = "review_provider must be either gemini or claude."
+  }
+}
+
+variable "claude_model" {
+  description = "Claude model id used for reviews (Claude API)."
+  type        = string
+  default     = "claude-opus-5-6"
+}
+
+variable "claude_effort" {
+  description = "Claude thinking effort: higher finds more, costs more output tokens and takes longer."
+  type        = string
+  default     = "medium"
+  validation {
+    condition     = contains(["low", "medium", "high", "xhigh", "max"], var.claude_effort)
+    error_message = "claude_effort must be one of low, medium, high, xhigh, max."
+  }
 }
 
 variable "lambda_memory_mb" {
