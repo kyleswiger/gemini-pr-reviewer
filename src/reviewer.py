@@ -8,14 +8,20 @@ from dataclasses import dataclass, replace
 
 from claude import ClaudeClient, ClaudeUnavailable
 from github import GitHubClient
-from gemini import GeminiClient, GeminiIncomplete, GeminiQuotaExhausted, GeminiUnavailable
+from gemini import (
+    GeminiClient,
+    GeminiIncomplete,
+    GeminiQuotaExhausted,
+    GeminiUnavailable,
+    describe_error,
+)
 from review_prompt import STATUS_DESCRIPTION_MAX, clip_status
 from ssm_secrets import get_anthropic_api_key
 
 logger = logging.getLogger()
 
-# Which provider reviews first: "gemini" (Claude steps in on GeminiUnavailable,
-# if a Claude key is configured) or "claude" (Gemini steps in on any failure).
+# Which provider reviews first: "gemini" (Claude steps in, if a Claude key is
+# configured) or "claude" (Gemini steps in). Any failure of the first one counts.
 REVIEW_PROVIDER = os.environ.get("REVIEW_PROVIDER", "gemini").strip().lower()
 
 # Kept for the second provider while the first one runs. Without it Gemini's
@@ -29,25 +35,35 @@ POST_RESERVE_SECONDS = 10.0
 
 
 @dataclass(frozen=True)
+class ProviderFailure:
+    """Why one provider produced no review."""
+
+    status_description: str
+    short_description: str
+
+
+@dataclass(frozen=True)
 class Review:
     markdown: str
     provider: str  # "Gemini" or "Claude"
     model: str | None
     # Set when the preferred provider failed first.
-    fallback_from: GeminiUnavailable | ClaudeUnavailable | None = None
+    fallback_from: ProviderFailure | None = None
 
 
 class AllProvidersUnavailable(RuntimeError):
     """The preferred provider and the fallback both failed."""
 
-    def __init__(
-        self,
-        first: GeminiUnavailable | ClaudeUnavailable,
-        second: GeminiUnavailable | ClaudeUnavailable,
-    ) -> None:
+    def __init__(self, first: ProviderFailure, second: ProviderFailure) -> None:
         full = f"{first.status_description}; {second.status_description}"
-        short = f"{first.short_description}; {second.short_description}"
-        self.status_description = full if len(full) <= STATUS_DESCRIPTION_MAX else clip_status(short)
+        text = full
+        if len(text) > STATUS_DESCRIPTION_MAX:
+            text = f"{first.short_description}; {second.short_description}"
+        if len(text) > STATUS_DESCRIPTION_MAX:
+            # Cut both evenly, so the first can never push the second out.
+            half = (STATUS_DESCRIPTION_MAX - len("; ")) // 2
+            text = "; ".join(clip_status(f.short_description, half) for f in (first, second))
+        self.status_description = text
         super().__init__(full)
 
 
@@ -158,34 +174,50 @@ async def _claude_review(pr: dict, time_budget: float | None) -> Review:
     return Review(markdown, "Claude", client.used_model)
 
 
-async def _generate_review(pr: dict, deadline: float | None) -> Review:
-    """Run the preferred provider, then the other one if it is unavailable.
+def _provider_failure(provider: str, exc: Exception) -> ProviderFailure:
+    if isinstance(exc, (GeminiUnavailable, ClaudeUnavailable)):
+        return ProviderFailure(exc.status_description, exc.short_description)
+    # Mostly Gemini's plain errors: a 400/403/404 (revoked key, retired model)
+    # or a dropped connection. The clients have not logged a traceback.
+    logger.error("%s failed with %s", provider, type(exc).__name__, exc_info=exc)
+    text = describe_error(exc) if provider == "Gemini" else f"{provider} failed: {type(exc).__name__}"
+    return ProviderFailure(clip_status(text), clip_status(text))
 
+
+async def _generate_review(pr: dict, deadline: float | None) -> Review:
+    """Run the preferred provider, then the other one if it fails in any way.
+
+    A permanent error (revoked key, retired model) falls back too: the review
+    still runs, and its header, the status and the log name the error.
     `deadline` is the watchdog's, on the event loop's clock (None: no limit).
     """
     if REVIEW_PROVIDER == "claude":
-        first, second = _claude_review, _gemini_review
+        first, second = ("Claude", _claude_review), ("Gemini", _gemini_review)
     else:
         if REVIEW_PROVIDER != "gemini":
             logger.warning("Unknown REVIEW_PROVIDER %r; using gemini", REVIEW_PROVIDER)
         if get_anthropic_api_key() is None:
+            # Gemini alone: its own errors and its full time budget.
             return await _gemini_review(pr, None)
-        first, second = _gemini_review, _claude_review
+        first, second = ("Gemini", _gemini_review), ("Claude", _claude_review)
 
     def budget(reserve: float) -> float | None:
         if deadline is None:
             return None
         return max(deadline - asyncio.get_running_loop().time() - reserve, 0.0)
 
+    first_name, first_review = first
+    second_name, second_review = second
+    # `except Exception` leaves CancelledError alone: that is the watchdog.
     try:
-        return await first(pr, budget(POST_RESERVE_SECONDS + FALLBACK_RESERVE_SECONDS))
-    except (GeminiUnavailable, ClaudeUnavailable) as exc:
-        failure = exc
-    logger.warning("Falling back to the other provider: %s", failure.status_description)
+        return await first_review(pr, budget(POST_RESERVE_SECONDS + FALLBACK_RESERVE_SECONDS))
+    except Exception as exc:
+        failure = _provider_failure(first_name, exc)
+    logger.warning("Falling back to %s: %s", second_name, failure.status_description)
     try:
-        review = await second(pr, budget(POST_RESERVE_SECONDS))
-    except (GeminiUnavailable, ClaudeUnavailable) as exc:
-        raise AllProvidersUnavailable(failure, exc) from exc
+        review = await second_review(pr, budget(POST_RESERVE_SECONDS))
+    except Exception as exc:
+        raise AllProvidersUnavailable(failure, _provider_failure(second_name, exc)) from exc
     return replace(review, fallback_from=failure)
 
 

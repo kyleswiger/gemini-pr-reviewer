@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import subprocess
 import sys
 import unittest
 from unittest import mock
@@ -203,6 +204,40 @@ class ClaudeClientTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.wait_for(_review(_claude_client(hang), time_budget=0.1), 5)
         self.assertEqual(ctx.exception.status_description, f"Claude timed out on {MODEL}")
 
+    async def test_malformed_200_responses_become_claude_unavailable(self):
+        def ok(body, content_type):
+            return httpx2.Response(200, headers={"content-type": content_type}, text=body)
+
+        for name, response in (
+            ("empty", ok("", "text/event-stream")),
+            ("html", ok("<html>proxy error</html>", "text/html")),
+            ("broken event", ok("event: message_start\ndata: {oops\n\n", "text/event-stream")),
+        ):
+            with self.subTest(name):
+                self.assertTrue((await self._fails(response)).startswith("Claude failed: "))
+
+    async def test_missing_sdk_becomes_claude_unavailable(self):
+        client = _claude_client(_sse([_text()]))
+        with mock.patch.dict(sys.modules, {"anthropic": None}):  # None makes the import fail
+            with self.assertRaises(claude.ClaudeUnavailable) as ctx:
+                await _review(client)
+        self.assertEqual(
+            ctx.exception.status_description, "Claude SDK failed to load (ModuleNotFoundError)"
+        )
+
+    async def test_cancellation_is_not_converted(self):
+        started = asyncio.Event()
+
+        async def hang():
+            started.set()
+            await asyncio.sleep(3600)
+
+        task = asyncio.create_task(_review(_claude_client(hang)))
+        await started.wait()
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+
     async def test_no_time_left_makes_no_request(self):
         requests = []
         with self.assertRaises(claude.ClaudeUnavailable):
@@ -216,6 +251,39 @@ async def _quota(model, request):
 
 async def _gemini_503(model, request):
     return _status(503, "UNAVAILABLE")
+
+
+def _gemini_status(code):
+    async def handler(model, request):
+        return _status(code, "X", "Consumer 'api_key:SECRET' has been suspended")
+    return handler
+
+
+def _gemini_raises(exc_type):
+    async def handler(model, request):
+        raise exc_type("boom", request=request)
+    return handler
+
+
+class _FakeProvider:
+    """A client that records its time budget, then fails, answers or hangs."""
+
+    used_model = "fake"
+
+    def __init__(self, outcome):
+        self.outcome = outcome
+        self.time_budget = "not called"
+
+    def __call__(self):
+        return self
+
+    async def generate_review(self, *, time_budget=None, **pr):
+        self.time_budget = time_budget
+        if self.outcome == "hang":
+            await asyncio.sleep(3600)
+        if isinstance(self.outcome, Exception):
+            raise self.outcome
+        return self.outcome
 
 
 @mock.patch.multiple(gemini, **FAST)
@@ -311,6 +379,80 @@ class ProviderSelectionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(text.startswith("Gemini "))
                 self.assertIn(expected, text)
 
+    async def test_plain_gemini_errors_fall_back_to_claude(self):
+        for handler, reason in (
+            (_gemini_status(400), "Gemini error 400 on primary"),
+            (_gemini_status(403), "Gemini error 403 on primary"),
+            (_gemini_status(404), "Gemini error 404 on primary"),
+            (_gemini_raises(httpx.ConnectError), "Gemini unreachable (ConnectError)"),
+            (_gemini_raises(httpx.RemoteProtocolError), "Gemini unreachable (RemoteProtocolError)"),
+        ):
+            with self.subTest(reason), self.assertLogs(level="WARNING") as logs:
+                _, gh, _, _ = await self._run(gemini_handler=handler)
+                self.assertEqual(gh.statuses, [("success", f"Claude review posted ({reason})")])
+                self.assertIn(f"Fallback review: {reason}", gh.reviews[0])
+                self.assertNotIn("SECRET", gh.reviews[0])  # reviews are public
+                self.assertIn(reason, "\n".join(logs.output))
+
+    async def test_plain_gemini_errors_are_unchanged_without_a_claude_key(self):
+        for handler, name in (
+            (_gemini_status(403), "HTTPStatusError"),
+            (_gemini_raises(httpx.ConnectError), "ConnectError"),
+        ):
+            with self.subTest(name):
+                result, gh, _, _ = await self._run(gemini_handler=handler, key=None)
+                self.assertEqual(result, {"success": False, "reason": "exception", "error": name})
+                self.assertEqual(gh.statuses, [("error", f"Review failed: {name}")])
+
+    async def test_unexpected_claude_failures_fall_back_to_gemini(self):
+        html = httpx2.Response(200, headers={"content-type": "text/html"}, text="<html>")
+        _, gh, _, _ = await self._run(provider="claude", claude_response=html)
+        self.assertEqual(gh.statuses[0][0], "success")
+        with mock.patch.dict(sys.modules, {"anthropic": None}):
+            _, gh, gemini_calls, _ = await self._run(provider="claude")
+        self.assertEqual(gemini_calls, ["primary"])
+        self.assertIn("Fallback review: Claude SDK failed to load", gh.reviews[0])
+
+    async def test_claude_then_plain_gemini_error_names_both(self):
+        result, gh, _, _ = await self._run(
+            provider="claude",
+            claude_response=_error(401, "authentication_error"),
+            gemini_handler=_gemini_status(400),
+        )
+        self.assertEqual(result["reason"], "all_providers_unavailable")
+        self.assertEqual(
+            gh.statuses, [("error", "Claude API key rejected (401); Gemini error 400 on primary")]
+        )
+
+    async def test_long_reasons_are_cut_evenly(self):
+        failures = [reviewer.ProviderFailure(c * 140, c * 140) for c in "ab"]
+        text = reviewer.AllProvidersUnavailable(*failures).status_description
+        self.assertEqual(text, f"{'a' * 68}…; {'b' * 68}…")
+
+    async def _run_fakes(self, first, second, timeout):
+        gh = FakeGitHub()
+        with mock.patch.multiple(
+            reviewer, GitHubClient=gh, GeminiClient=first, ClaudeClient=second,
+            REVIEW_PROVIDER="gemini", get_anthropic_api_key=lambda: "k",
+        ):
+            result = await reviewer.run_pr_review_pipeline(dict(PAYLOAD), timeout_seconds=timeout)
+        return result, gh
+
+    async def test_both_providers_get_a_bounded_budget(self):
+        first, second = _FakeProvider(RuntimeError("x")), _FakeProvider(REVIEW)
+        with mock.patch.multiple(reviewer, FALLBACK_RESERVE_SECONDS=100.0, POST_RESERVE_SECONDS=10.0):
+            await self._run_fakes(first, second, timeout=220.0)
+        self.assertAlmostEqual(first.time_budget, 110.0, delta=2)
+        self.assertAlmostEqual(second.time_budget, 210.0, delta=2)
+
+    async def test_watchdog_during_the_fallback_still_sets_error(self):
+        first, second = _FakeProvider(RuntimeError("x")), _FakeProvider("hang")
+        result, gh = await self._run_fakes(first, second, timeout=0.2)
+        self.assertNotEqual(second.time_budget, "not called")
+        self.assertEqual(result, {"success": False, "reason": "timeout"})
+        self.assertEqual(gh.reviews, [])
+        self.assertEqual([state for state, _ in gh.statuses], ["error"])
+
     async def test_a_hung_gemini_leaves_the_reserve_for_claude(self):
         async def hang(model, request):
             await asyncio.sleep(3600)
@@ -321,6 +463,16 @@ class ProviderSelectionTests(unittest.IsolatedAsyncioTestCase):
             result, gh, _, _ = await self._run(gemini_handler=hang, timeout=4.0)
         self.assertEqual(result["provider"], "Claude")
         self.assertEqual(gh.statuses[0][0], "success")
+
+
+class ColdStartTests(unittest.TestCase):
+    def test_webhook_entrypoint_does_not_import_anthropic(self):
+        # A fresh interpreter: this test module has imported it already.
+        code = "import sys, main; sys.exit('anthropic' in sys.modules)"
+        src = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src")
+        env = {**os.environ, "AWS_DEFAULT_REGION": "us-east-1"}
+        done = subprocess.run([sys.executable, "-c", code], cwd=src, env=env, capture_output=True)
+        self.assertEqual(done.returncode, 0, done.stderr.decode() or "anthropic was imported")
 
 
 class AnthropicKeyTests(unittest.TestCase):
@@ -340,6 +492,11 @@ class AnthropicKeyTests(unittest.TestCase):
             with self.subTest(code):
                 self.ssm.get_parameter.side_effect = ClientError({"Error": {"Code": code}}, "GetParameter")
                 self.assertIsNone(ssm_secrets.get_anthropic_api_key())
+
+    def test_blank_parameter_means_off_on_warm_calls_too(self):
+        self.ssm.get_parameter.return_value = {"Parameter": {"Value": " \n"}}
+        self.assertIsNone(ssm_secrets.get_anthropic_api_key())
+        self.assertIsNone(ssm_secrets.get_anthropic_api_key())
 
     def test_key_is_read_from_the_prefix_and_cached(self):
         self.ssm.get_parameter.return_value = {"Parameter": {"Value": "sk-test\n"}}

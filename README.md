@@ -246,11 +246,13 @@ All defaults live in `terraform/variables.tf`. Override via `-var` or a `terrafo
 | `REVIEW_PROVIDER` | Claude key in SSM | Behaviour |
 |---|---|---|
 | `gemini` (default) | no | Gemini only |
-| `gemini` | yes | Gemini; Claude when every Gemini model is out of quota, unavailable, timed out or returned an incomplete review |
-| `claude` | yes | Claude; Gemini when Claude fails for any reason (no credits, rate limit, refusal, timeout, ...) |
+| `gemini` | yes | Gemini; Claude when Gemini fails for any reason |
+| `claude` | yes | Claude; Gemini when Claude fails for any reason |
 | `claude` | no | Gemini, with a note in the review that the Claude key is missing |
 
-The review names the model that wrote it and, after a fallback, why the first provider was skipped. The commit status stays `gemini-pr-review` whoever reviews. If both providers fail, the status is `error` and names both reasons.
+"Any reason" covers quota, outages, dropped connections, timeouts, refusals, incomplete reviews and an empty credit balance. It also covers mistakes that will not fix themselves, such as a revoked key or a retired model. Those reviews keep passing the check on the second provider, so look at the "Fallback review" line: with Gemini first, every such review spends Claude credits.
+
+The review names the model that wrote it and, after a fallback, why the first provider was skipped. The commit status stays `gemini-pr-review` whoever reviews. If both providers fail, the status is `error` and names both reasons, shortened to fit GitHub's 140 characters; the log has them in full.
 
 The Lambda reads these environment variables. Terraform sets the first three; the rest have defaults in the code.
 
