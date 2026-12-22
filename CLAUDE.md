@@ -65,3 +65,5 @@ GitHub ─webhook─▶ Lambda Function URL ─▶ Mangum ─▶ FastAPI /webhoo
 ### Async self-invoke path
 
 `main.py` self-invokes with the parsed GitHub payload plus `is_async_exec`. Mangum cannot route that shape, so `handler()` dispatches it straight to the pipeline before Mangum. The FastAPI route never honours `is_async_exec`: an HTTP body carrying it is an unsigned request like any other and must pass the HMAC check (`test_unsigned_is_async_exec_body_is_rejected_before_pipeline`).
+
+If the self-invoke raises, the route reviews inside the request, under the same watchdog (`_watchdog_seconds`, measured after the failed invoke, from the Lambda context Mangum puts in `request.scope["aws.context"]`). GitHub stops waiting after 10s, so such a delivery usually shows as failed even when the review completes; the commit status is the result.
