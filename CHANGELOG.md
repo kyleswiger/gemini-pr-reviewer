@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.2.1](https://github.com/kyleswiger/gemini-pr-reviewer/compare/v1.2.0...v1.2.1) (2026-12-22)
+
+
+### Bug Fixes
+
+* bound the in-request review with the Lambda watchdog ([#31](https://github.com/kyleswiger/gemini-pr-reviewer/issues/31)) ([94c4477](https://github.com/kyleswiger/gemini-pr-reviewer/commit/94c447755eef7c6476cb158ee42312649b74e0d3))
+
 ## [1.2.0](https://github.com/kyleswiger/gemini-pr-reviewer/compare/v1.1.0...v1.2.0) (2026-12-22)
 
 
