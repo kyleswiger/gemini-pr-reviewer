@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.2.0](https://github.com/kyleswiger/gemini-pr-reviewer/compare/v1.1.0...v1.2.0) (2026-12-22)
+
+
+### Features
+
+* add Claude as a second review provider ([#29](https://github.com/kyleswiger/gemini-pr-reviewer/issues/29)) ([e9397f2](https://github.com/kyleswiger/gemini-pr-reviewer/commit/e9397f2f785f397a4e3b6a7258235696ddda83d0))
+
 ## [1.1.0](https://github.com/kyleswiger/gemini-pr-reviewer/compare/v1.0.3...v1.1.0) (2026-12-21)
 
 
