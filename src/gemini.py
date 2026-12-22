@@ -149,6 +149,20 @@ def _describe_kinds(failures: list[_ModelUnavailable]) -> str:
     return f"Gemini failed: {'/'.join(dict.fromkeys(f.label for f in failures))}"
 
 
+def describe_error(exc: Exception) -> str:
+    """Status description for an error GeminiClient raises as is.
+
+    Leaves out Google's own message: this text ends up in PR comments, and a
+    403 for a suspended key quotes the key. The message is in the log.
+    """
+    if isinstance(exc, httpx.HTTPStatusError):
+        model = exc.request.url.path.rsplit("/", 1)[-1].split(":", 1)[0]
+        return f"Gemini error {exc.response.status_code} on {model}"
+    if isinstance(exc, httpx.TransportError):
+        return f"Gemini unreachable ({type(exc).__name__})"
+    return f"Gemini failed: {type(exc).__name__}"
+
+
 def _error_details(body: dict) -> list[dict]:
     return body.get("error", {}).get("details") or []
 

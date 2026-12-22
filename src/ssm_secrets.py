@@ -64,7 +64,8 @@ def get_anthropic_api_key() -> str | None:
     """The Claude API key, or None when it is not configured (feature off).
 
     Unlike the other secrets this one is optional, so no failure to read it may
-    raise. A miss is not cached: a key created later works without a cold start.
+    raise. A blank value counts as not configured. A miss is not cached: a key
+    created later works without a cold start.
     """
     if ANTHROPIC_API_KEY_PARAM in _secret_cache:
         return _secret_cache[ANTHROPIC_API_KEY_PARAM]
@@ -76,7 +77,10 @@ def get_anthropic_api_key() -> str | None:
             logger.info("SSM parameter %s not set; Claude is off", ANTHROPIC_API_KEY_PARAM)
         else:
             logger.exception("Failed to fetch SSM parameter %s", ANTHROPIC_API_KEY_PARAM)
-        return os.environ.get("ANTHROPIC_API_KEY") or None
+        return os.environ.get("ANTHROPIC_API_KEY", "").strip() or None
     key = response["Parameter"]["Value"].strip()
+    if not key:
+        logger.warning("SSM parameter %s is blank; Claude is off", ANTHROPIC_API_KEY_PARAM)
+        return None
     _secret_cache[ANTHROPIC_API_KEY_PARAM] = key
-    return key or None
+    return key

@@ -74,13 +74,21 @@ class ClaudeClient:
         diff_content: str,
         time_budget: float | None = None,
     ) -> str:
-        """Return a finished review, or raise ClaudeUnavailable."""
+        """Return a finished review, or raise ClaudeUnavailable.
+
+        Every failure becomes ClaudeUnavailable, whatever its type. Only
+        cancellation (the pipeline's watchdog) passes through.
+        """
         cap = REQUEST_TIMEOUT_SECONDS if time_budget is None else min(REQUEST_TIMEOUT_SECONDS, time_budget)
         if cap < MIN_REQUEST_SECONDS:
             raise ClaudeUnavailable("Claude not tried: no time left")
         deadline = asyncio.get_running_loop().time() + cap
 
-        import anthropic
+        try:
+            import anthropic
+        except Exception as exc:
+            logger.exception("The anthropic package cannot be imported")
+            raise ClaudeUnavailable(f"Claude SDK failed to load ({type(exc).__name__})") from exc
 
         logger.info("Calling Claude API (%s) for PR analysis...", self.model)
         try:
@@ -90,6 +98,12 @@ class ClaudeClient:
                 message = await self._request(
                     cap, build_user_content(pr_title, pr_body, files_summary, diff_content)
                 )
+            review = _extract_review(message, self.model)
+            # Not always self.model: names the fallback model when it took over.
+            self.used_model = message.model
+            return review
+        except ClaudeUnavailable:
+            raise
         except (TimeoutError, anthropic.APITimeoutError) as exc:
             # Tokens generated before the cut are billed, but no usage arrives.
             logger.error("Claude %s timed out after <=%.0fs; its usage is not logged", self.model, cap)
@@ -103,11 +117,12 @@ class ClaudeClient:
                 getattr(exc, "request_id", None),
             )
             raise ClaudeUnavailable(description) from exc
-
-        review = _extract_review(message, self.model)
-        # Not always self.model: names the fallback model when it took over.
-        self.used_model = message.model
-        return review
+        except Exception as exc:
+            # The SDK lets some malformed responses out as plain exceptions: a
+            # 200 without an event stream is an AssertionError, a broken event
+            # a JSONDecodeError.
+            logger.exception("Claude %s failed with an unexpected %s", self.model, type(exc).__name__)
+            raise ClaudeUnavailable(f"Claude failed: {type(exc).__name__}") from exc
 
     async def _request(self, timeout: float, user_content: str) -> anthropic.types.beta.BetaMessage:
         import anthropic
