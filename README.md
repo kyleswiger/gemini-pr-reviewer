@@ -237,8 +237,8 @@ All defaults live in `terraform/variables.tf`. Override via `-var` or a `terrafo
 | `lambda_memory_mb` | `512` | More memory also means more CPU — bump if cold starts lag. |
 | `lambda_timeout_seconds` | `240` | Must cover the Gemini budget (90s request timeout + 45s retry budget) plus GitHub calls and a 20s reserve for the final status. |
 | `review_provider` | `gemini` | Who reviews first: `gemini` or `claude`. |
-| `claude_model` | `claude-opus-5-6` | Any Claude API model id. |
-| `claude_effort` | `medium` | `low` to `max`. Higher finds more, costs more and takes longer. |
+| `claude_model` | `claude-opus-5-6` | A Claude API model id that accepts `claude_effort`; see [Claude models](#claude-models). |
+| `claude_effort` | `medium` | `low`, `medium`, `high`, `xhigh` or `max`; not every model takes the last two. Higher finds more, costs more and takes longer. |
 | `log_retention_days` | `14` | CloudWatch retention. |
 
 ### Review providers
@@ -264,6 +264,18 @@ The Lambda reads these environment variables. Terraform sets the first three; th
 | `CLAUDE_MAX_OUTPUT_TOKENS` | `16000` | Covers thinking and the review, so it caps the cost of one review. |
 | `CLAUDE_REQUEST_TIMEOUT_SECONDS` | `180` | Upper limit; the time left in the Lambda usually applies first. |
 | `REVIEW_FALLBACK_RESERVE_SECONDS` | `100` | Time kept for the second provider while the first one runs. |
+
+#### Claude models
+
+Every request sends `claude_effort` as `output_config.effort`, so `claude_model` must be a model that supports it. Others, such as Claude Haiku 4.5 and Claude Sonnet 4.5, reject the request, and every Claude review fails. Anthropic's [effort page](https://platform.claude.com/docs/en/build-with-claude/effort) has the current list; check it before changing the model. As of December 2026:
+
+- **All five levels:** Claude 4.7 and later models, including Claude Haiku 5.5.
+- **No `xhigh`:** Claude Opus 4.6 and Claude Sonnet 4.6.
+- **No `xhigh` or `max`:** Claude Opus 4.5 (deprecated).
+
+Terraform checks only that `claude_effort` is one of the five levels, not that the model accepts it.
+
+#### Usage
 
 Every Claude attempt that returns usage logs one JSON line. To measure credit use, run this in CloudWatch Logs Insights on `/aws/lambda/gemini-pr-reviewer`:
 

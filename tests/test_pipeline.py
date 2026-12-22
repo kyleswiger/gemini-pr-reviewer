@@ -4,7 +4,8 @@ No Claude key is configured here; test_claude.py covers the two-provider paths.
 Covers: one delivery is processed once (the pipeline never raises, so Lambda's
 async retry has nothing to retry), the 503 -> fallback model path through the
 real GeminiClient, incomplete reviews (issue #15) never posted as `success`,
-the watchdog, and the HMAC check on the HTTP route.
+the watchdog (also when the self-invoke fails and the review runs inside the
+webhook request), and the HMAC check on the HTTP route.
 
 stdlib unittest + httpx.MockTransport only — no network, no test dependencies.
 Run: python -m unittest discover -s tests   (or: pytest tests)
@@ -12,6 +13,9 @@ Run: python -m unittest discover -s tests   (or: pytest tests)
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import hmac
+import json
 import os
 import sys
 import unittest
@@ -207,6 +211,100 @@ class HandlerTests(unittest.TestCase):
 
     def test_watchdog_without_lambda_context_is_unbounded(self):
         self.assertIsNone(main._watchdog_seconds(None))
+
+
+SECRET = "s3cret"
+
+
+def _webhook_event() -> dict:
+    """A signed webhook as the Lambda receives it (HTTP payload format 2.0)."""
+    body = json.dumps(PAYLOAD)
+    signature = hmac.new(SECRET.encode(), body.encode(), hashlib.sha256).hexdigest()
+    return {
+        "version": "2.0",
+        "routeKey": "$default",
+        "rawPath": "/webhook",
+        "rawQueryString": "",
+        "headers": {
+            "content-type": "application/json",
+            "x-github-event": "pull_request",
+            "x-github-delivery": "d-1",
+            "x-hub-signature-256": f"sha256={signature}",
+        },
+        "requestContext": {
+            "http": {"method": "POST", "path": "/webhook", "protocol": "HTTP/1.1", "sourceIp": "127.0.0.1"},
+        },
+        "body": body,
+        "isBase64Encoded": False,
+    }
+
+
+class WebhookDispatchTests(unittest.TestCase):
+    """Signed webhooks through the real handler, Mangum and route."""
+
+    def setUp(self):
+        # IsolatedAsyncioTestCase clears the current loop, which Mangum needs.
+        asyncio.set_event_loop(main._loop)
+        self.gh = FakeGitHub()
+        self.lambda_client = mock.Mock()
+        for patcher in (
+            mock.patch.dict(os.environ, {"AWS_LAMBDA_FUNCTION_NAME": "fn"}),
+            mock.patch.object(main, "get_webhook_secret", return_value=SECRET),
+            mock.patch.object(main, "GitHubClient", self.gh),
+            mock.patch.object(main, "_lambda_client", self.lambda_client),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def _deliver(self, context) -> tuple[int, dict]:
+        response = main.handler(_webhook_event(), context)
+        return response["statusCode"], json.loads(response["body"])
+
+    def test_queued_delivery_does_not_run_the_pipeline_in_the_request(self):
+        pipeline = mock.AsyncMock()
+        with mock.patch.object(main, "run_pr_review_pipeline", pipeline):
+            status, body = self._deliver(_Context(240_000))
+        self.assertEqual((status, body["status"]), (200, "queued"))
+        pipeline.assert_not_awaited()
+        self.lambda_client.invoke.assert_called_once()
+        kwargs = self.lambda_client.invoke.call_args.kwargs
+        self.assertEqual((kwargs["FunctionName"], kwargs["InvocationType"]), ("fn", "Event"))
+        self.assertEqual(json.loads(kwargs["Payload"]), dict(PAYLOAD, is_async_exec=True, delivery="d-1"))
+        self.assertEqual([state for state, _ in self.gh.statuses], ["pending"])
+
+    def test_failed_self_invoke_past_the_deadline_ends_in_error_not_pending(self):
+        async def slow(model, request):
+            await asyncio.sleep(4)  # well past the watchdog, then succeeds
+            return httpx.Response(200, json=OK_BODY)
+
+        self.lambda_client.invoke.side_effect = RuntimeError("throttled")
+        factory, calls = _gemini_factory(slow)
+        # Nothing but the reserve is left, so the watchdog is at its 1s floor.
+        context = _Context(int(main.STATUS_RESERVE_SECONDS * 1000))
+        with mock.patch.object(reviewer, "GitHubClient", self.gh), \
+                mock.patch.object(reviewer, "GeminiClient", factory), \
+                mock.patch.object(reviewer, "get_anthropic_api_key", return_value=None):
+            status, body = self._deliver(context)
+        self.assertEqual((status, body), (200, {"success": False, "reason": "timeout"}))
+        self.assertEqual(calls, ["primary"])
+        self.assertEqual(self.gh.reviews, [])
+        self.assertEqual([state for state, _ in self.gh.statuses], ["pending", "error"])
+        self.assertIn("timed out", self.gh.statuses[-1][1])
+
+    def test_failed_self_invoke_gets_the_time_left_after_the_invoke(self):
+        context = _Context(240_000)
+
+        def slow_failure(**kwargs):
+            context.remaining_ms = 200_000
+            raise RuntimeError("throttled")
+
+        self.lambda_client.invoke.side_effect = slow_failure
+        pipeline = mock.AsyncMock(return_value={"success": True})
+        with mock.patch.object(main, "run_pr_review_pipeline", pipeline):
+            status, _ = self._deliver(context)
+        self.assertEqual(status, 200)
+        pipeline.assert_awaited_once()
+        self.assertEqual(pipeline.await_args.kwargs["timeout_seconds"], 200 - main.STATUS_RESERVE_SECONDS)
 
 
 class WebhookAuthTests(unittest.TestCase):

@@ -22,7 +22,7 @@ logger.setLevel(os.environ.get("LOG_LEVEL", "INFO"))
 
 _lambda_client = boto3.client("lambda")
 
-# Held back from the Lambda's remaining time when the async review starts, so
+# Held back from the Lambda's remaining time when a review starts, so
 # the watchdog in run_pr_review_pipeline can still write the `error` status
 # before Lambda kills the sandbox (a kill leaves the required check `pending`).
 STATUS_RESERVE_SECONDS = 20.0
@@ -129,14 +129,18 @@ async def webhook(request: Request) -> JSONResponse:
                     status_code=200,
                     content={"received": True, "status": "queued", "event": event, "action": action},
                 )
-            except Exception as exc:
+            except Exception:
                 logger.exception("Failed to trigger async Lambda invocation")
-                # Fallback to in-flight processing if self-invoke fails
-                result = await run_pr_review_pipeline(payload)
-                return JSONResponse(status_code=200, content=result)
 
-        # Local execution / non-Lambda fallback
-        result = await run_pr_review_pipeline(payload)
+        # The self-invoke failed, or this is a local run: review inside the
+        # request. On Lambda it needs the same watchdog as the async run, or a
+        # kill at the Lambda timeout leaves the check `pending`. The caller has
+        # usually hung up by then; the commit status is the real answer. Mangum
+        # puts the Lambda context in the scope; a local server has none, and
+        # nothing there kills the run, so it gets no deadline.
+        timeout = _watchdog_seconds(request.scope.get("aws.context"))
+        logger.info("Reviewing inside the request delivery=%s watchdog=%ss", delivery, timeout)
+        result = await run_pr_review_pipeline(payload, timeout_seconds=timeout)
         return JSONResponse(status_code=200, content=result)
 
     return JSONResponse(
