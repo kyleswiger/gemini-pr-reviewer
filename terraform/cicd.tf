@@ -105,7 +105,7 @@ locals {
 
 module "ci_deploy" {
   count  = local.cicd_count
-  source = "github.com/kyleswiger/aws-deployment-tooling//terraform-modules/github-oidc-role?ref=v1.2.0"
+  source = "github.com/kyleswiger/aws-deployment-tooling//terraform-modules/github-oidc-role?ref=v1.2.1"
 
   name_prefix = "${var.project_name}-deploy"
   github_repo = var.github_repository
@@ -123,7 +123,7 @@ module "ci_deploy" {
 
 module "ci_drift" {
   count  = local.cicd_count
-  source = "github.com/kyleswiger/aws-deployment-tooling//terraform-modules/github-oidc-role?ref=v1.2.0"
+  source = "github.com/kyleswiger/aws-deployment-tooling//terraform-modules/github-oidc-role?ref=v1.2.1"
 
   name_prefix          = "${var.project_name}-drift"
   github_repo          = var.github_repository
