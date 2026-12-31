@@ -1,5 +1,5 @@
-fastapi==0.168.3
+fastapi==0.169.1
 mangum==0.22.0
 httpx==0.29.0
-boto3>=1.44.19
-anthropic==2.24.0
+boto3>=1.45.8
+anthropic==2.25.0
